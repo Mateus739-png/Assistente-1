@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Ambientes virtuais
+.venv/
+venv/
+
+# Logs
+logs/
+*.log
+
+# Dados pessoais do Jarvis
+memoria/conversas/
+memoria/backups/
+memoria/memoria.json
+memoria/preferencias.json
+memoria/agenda.json
+memoria/contatos.json
+
+# Credenciais
+.env
+.env.*
+credentials.json
+token.json
+secrets/
+
+# Temporarios
+*.tmp
+*.bak

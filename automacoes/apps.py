@@ -1,7 +1,9 @@
 import os
-import subprocess
 import ctypes
 import time
+import logging
+
+from .app_manager import APP_ALIASES, APP_REGISTRY, abrir_aplicativo, abrir_url_no_navegador
 
 VK_MEDIA_NEXT_TRACK = 0xB0
 VK_MEDIA_PREV_TRACK = 0xB1
@@ -9,50 +11,26 @@ VK_MEDIA_PLAY_PAUSE = 0xB3
 
 
 def abrir_programa(nome, mensagem, argumentos=()):
-    argumentos = list(argumentos)
-    try:
-        subprocess.Popen([nome, *argumentos])
-        return mensagem
-    except FileNotFoundError:
-        caminhos = {
-            "steam": [
-                r"C:\Program Files (x86)\Steam\steam.exe",
-                r"C:\Program Files\Steam\steam.exe",
-            ],
-            "code": [
-                r"C:\Program Files\Microsoft VS Code\Code.exe",
-                os.path.expandvars(r"%LOCALAPPDATA%\Programs\Microsoft VS Code\Code.exe"),
-            ],
-            "edge": [
-                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-            ],
-            "chrome": [
-                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-                r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-            ],
-        }
-        for caminho in caminhos.get(nome, []):
-            if os.path.isfile(caminho):
-                try:
-                    subprocess.Popen([caminho, *argumentos])
-                    return mensagem
-                except OSError as erro:
-                    print(f"Erro ao iniciar {nome} em {caminho}: {erro}")
-                    break
-        print(f"Programa n\u00e3o encontrado: {nome}")
-        return f"N\u00e3o consegui abrir {nome}."
-    except OSError as erro:
-        print(f"Erro ao abrir {nome}: {erro}")
-        return f"N\u00e3o consegui abrir {nome}."
+    aliases_executaveis = {
+        "explorer.exe": "explorer",
+        "calc.exe": "calculadora",
+        "code": "vscode",
+        "code.exe": "vscode",
+        "msedge": "edge",
+        "chrome.exe": "chrome",
+    }
+    chave = aliases_executaveis.get(nome.casefold()) or APP_ALIASES.get(nome.casefold())
+    if not chave:
+        logging.getLogger(__name__).error("Executavel sem cadastro seguro: %s", nome)
+        return f"Nao encontrei um lancador cadastrado para {nome}."
+    return abrir_aplicativo(chave, argumentos)
 
 def abrir_link(link, mensagem):
-    try:
-        os.startfile(link)
-        return mensagem
-    except (OSError, AttributeError) as erro:
-        print(f"Erro ao abrir {link}: {erro}")
-        return f"Não consegui abrir {link}."
+    for spec in APP_REGISTRY.values():
+        if spec.uri and spec.uri.casefold() == link.casefold():
+            return abrir_aplicativo(spec.key)
+    descricao = mensagem.removeprefix("Abrindo ").removesuffix(".")
+    return abrir_url_no_navegador(link, descricao)
 
 def abrir_edge():
     return abrir_programa(
@@ -69,10 +47,11 @@ def abrir_chrome():
 
 
 def abrir_calculadora():
-    return abrir_programa(
-        "calc.exe",
-        "Abrindo a calculadora."
-    )
+    return abrir_aplicativo("calculadora")
+
+
+def abrir_explorador():
+    return abrir_aplicativo("explorer")
 
 
 def abrir_steam():
@@ -88,24 +67,10 @@ def abrir_whatsapp():
     )
 
 def abrir_spotify():
-    executavel = r"C:\Users\User\AppData\Roaming\Spotify\Spotify.exe"
-    try:
-        subprocess.Popen([executavel])
-        return "Abrindo o Spotify."
-    except OSError as erro:
-        print(f"Erro ao abrir Spotify em {executavel}: {erro}")
-        try:
-            os.startfile("spotify:")
-            return "Abrindo o Spotify."
-        except (OSError, AttributeError) as erro_uri:
-            print(f"Erro ao abrir o Spotify pelo protocolo: {erro_uri}")
-            return "N\u00e3o consegui abrir o Spotify."
+    return abrir_aplicativo("spotify")
 
 def abrir_discord():
-    return abrir_link(
-        "discord://",
-        "Abrindo o Discord."
-    )
+    return abrir_aplicativo("discord")
 
 
 # ==========================================================
@@ -166,12 +131,7 @@ def abrir_watch_dogs_2():
 # ==========================================================
 
 def abrir_tlauncher():
-    try:
-        os.startfile("TLauncher")
-        return "Abrindo o TLauncher."
-    except Exception as erro:
-        print(f"⚠️ Erro ao abrir TLauncher: {erro}")
-        return "Não consegui abrir o TLauncher."
+    return abrir_aplicativo("tlauncher")
 
 
 # ==========================================================
@@ -272,10 +232,9 @@ def _abrir_local(caminho, descricao):
     try:
         os.startfile(str(caminho))
         return f"Abrindo {descricao}."
-    except (OSError, AttributeError) as erro:
-        print(f"Erro ao abrir {caminho}: {erro}")
-        return f"Não consegui abrir {descricao}."
-
+    except (OSError, AttributeError):
+        logging.getLogger(__name__).exception("Falha ao abrir caminho local %s", caminho)
+        return f"Nao consegui abrir {descricao}."
 
 def abrir_downloads():
     return _abrir_local(PASTA_DOWNLOADS, "a pasta Downloads")

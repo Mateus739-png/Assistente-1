@@ -11,7 +11,7 @@ def transcrever(audio):
         "-m", WHISPER_MODEL,
         "-f", audio,
 
-        "-l", "pt",
+        "-l", "auto",
         "-nt",
         "-np",
 

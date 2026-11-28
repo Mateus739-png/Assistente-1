@@ -1,6 +1,6 @@
 """Ações permitidas quando a interface está no perfil público."""
 
-from .apps import abrir_calculadora, abrir_chrome, abrir_edge
+from .apps import abrir_calculadora, abrir_chrome, abrir_edge, abrir_spotify
 from .web import (
     abrir_google,
     abrir_youtube,
@@ -12,11 +12,18 @@ from .web import (
     extrair_consulta_video_youtube,
 )
 from . import normalizar_texto
+from .intents import interpret
+from .local_executor import executar_intencao_local
 
 
 def executar_comando_publico(texto):
     """Executa somente ações explícitas e não destrutivas do perfil público."""
     texto = normalizar_texto(texto)
+
+    interpretacao = interpret(texto)
+    resultado_local = executar_intencao_local(interpretacao, perfil="publico")
+    if resultado_local is not None:
+        return resultado_local
 
     pedido_spotify = extrair_pedido_spotify(texto)
     if pedido_spotify is not None:
@@ -33,6 +40,9 @@ def executar_comando_publico(texto):
         if consulta_video:
             return abrir_video_youtube(consulta_video)
         return "Diga qual video voce quer abrir no YouTube."
+
+    if texto in {"abrir spotify", "abrir o spotify", "abre spotify", "abre o spotify", "abra spotify", "abra o spotify"}:
+        return abrir_spotify()
 
     if "spotify" in texto:
         return "No perfil público, posso pesquisar no Spotify, mas não executar outros comandos dele."

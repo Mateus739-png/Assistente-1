@@ -9,18 +9,26 @@ import os
 import logging
 import hashlib
 import hmac
+import uuid
 
 from automacoes import (
     executar_comando,
+    normalizar_texto,
     tirar_print,
     obter_ultimo_print,
 )
 from automacoes.perfil_publico import executar_comando_publico
+from automacoes.intents import ConversationContext, Intent
+from automacoes.task_manager import StepStatus, TaskManager, TaskStatus
+from automacoes.conversation_store import ConversationStore
+from automacoes.memory_store import MemoryStore
+from automacoes.memory_intelligence import MemoryIntelligence
 
 from ia.qwen import (
     perguntar,
     analisar_imagem,
 )
+from ia.preferencias import PreferenceStore
 
 from ia.tts import falar
 
@@ -79,9 +87,23 @@ class JarvisInterface:
         self.gravacao_aula_thread = None
         self.gravacao_aula_stop = None
         self.perfil_atual = "P" + chr(250) + "blico"
+        self.contexto_intencoes = ConversationContext()
+        self.contexto_intencoes_lock = threading.Lock()
+        self.task_manager = TaskManager()
+        self.preference_store = PreferenceStore()
+        self.memory_store = MemoryStore()
+        self.memory_intelligence = MemoryIntelligence()
+        self.pending_memory_action = None
+        self.conversation_store = ConversationStore()
+        self.persistence_executor = ThreadPoolExecutor(max_workers=1)
+        self.conversation_id = None
+        self.conversation_messages = []
+        self._conversation_message_keys = set()
+        self._conversation_message_lock = threading.RLock()
 
         self.criar_estilo()
         self.criar_interface()
+        self.atualizar_conversas_recentes()
         self.atualizar_status("Pronto")
 
     # ======================================================
@@ -118,7 +140,7 @@ class JarvisInterface:
         logo.pack(side="left", padx=(0, 10))
         self._pilula(logo, 1, 1, 28, 28, 8, "#191918")
         logo.create_text(14, 14, text="N", fill="#ffffff", font=("Segoe UI", 11, "bold"))
-        tk.Label(marca, text="Nexo AI", font=("Segoe UI", 10, "bold"),
+        tk.Label(marca, text="Jarvis", font=("Segoe UI", 10, "bold"),
                  fg=texto, bg=sidebar_bg).pack(side="left")
 
         self.botao_nova_conversa = tk.Canvas(
@@ -143,17 +165,14 @@ class JarvisInterface:
                  fg="#99968e", bg=sidebar_bg, anchor="w").grid(
             row=2, column=0, sticky="ew", padx=20, pady=(0, 8)
         )
+        self.recentes_frame = tk.Frame(sidebar, bg=sidebar_bg)
+        self.recentes_frame.grid(row=3, column=0, sticky="new", padx=10, pady=4)
         self.recentes_vazio = tk.Label(
-            sidebar,
+            self.recentes_frame,
             text="Suas conversas aparecerao aqui.",
-            font=("Segoe UI", 8),
-            fg=suave,
-            bg=sidebar_bg,
-            anchor="w",
-            wraplength=195,
-            justify="left",
+            font=("Segoe UI", 8), fg=suave, bg=sidebar_bg,
+            anchor="w", wraplength=195, justify="left",
         )
-        self.recentes_vazio.grid(row=3, column=0, sticky="new", padx=20, pady=4)
 
         tk.Frame(sidebar, bg="#dfddd6", height=1).grid(
             row=5, column=0, sticky="ew", padx=10, pady=(0, 0)
@@ -309,7 +328,7 @@ class JarvisInterface:
 
         tk.Label(
             principal,
-            text="A Nexo pode cometer erros. Verifique informacoes importantes.",
+            text="O Jarvis pode cometer erros. Verifique informacoes importantes.",
             font=("Segoe UI", 7), fg="#aaa79f", bg=main_bg,
         ).grid(row=3, column=0, pady=(0, 7))
 
@@ -436,9 +455,21 @@ class JarvisInterface:
         self.atualizar_status(status)
 
     def nova_conversa(self):
+        with self.contexto_intencoes_lock:
+            task_id = self.contexto_intencoes.active_task_id
+            self.contexto_intencoes.clear()
+        if task_id:
+            task = self.task_manager.get(task_id)
+            if task and task.status in {TaskStatus.WAITING_INFO, TaskStatus.INTERPRETED}:
+                self._limpar_confirmacao_pendente(task, self.perfil_atual)
+                self.task_manager.cancel(task_id, "conversation context cleared")
         self.chat.configure(state="normal")
         self.chat.delete("1.0", "end")
         self.chat.configure(state="disabled")
+        with self._conversation_message_lock:
+            self.conversation_id = None
+            self.conversation_messages = []
+            self._conversation_message_keys.clear()
         self.chat_visible = True
         self.boas_vindas.place(relx=0.5, rely=0.47, anchor="center")
         self.entrada.delete(0, "end")
@@ -466,24 +497,179 @@ class JarvisInterface:
     # CHAT
     # ======================================================
 
-    def adicionar_mensagem(self, autor, mensagem):
-        logging.info("TEXTO | %s", mensagem)
+    def _ensure_conversation(self):
+        if getattr(self, "conversation_id", None):
+            return self.conversation_id
+        conversation = self.conversation_store.create()
+        self.conversation_id = conversation.conversation_id
+        return self.conversation_id
+
+    def _persist_message_async(self, conversation_id, author, content, message_id):
+        def persist():
+            try:
+                self.conversation_store.append_message(
+                    conversation_id, author, content, message_id=message_id
+                )
+                self.root.after(0, self.atualizar_conversas_recentes)
+            except Exception:
+                logging.exception("Falha ao persistir mensagem da conversa %s", conversation_id)
+        self.persistence_executor.submit(persist)
+
+    def atualizar_conversas_recentes(self):
+        if not hasattr(self, "recentes_frame"):
+            return
+        for child in self.recentes_frame.winfo_children():
+            child.destroy()
+        try:
+            recentes = self.conversation_store.list()
+        except Exception:
+            logging.exception("Falha ao carregar conversas recentes")
+            recentes = []
+        if not recentes:
+            self.recentes_vazio = tk.Label(
+                self.recentes_frame, text="Suas conversas aparecerao aqui.",
+                font=("Segoe UI", 8), fg="#85837c", bg="#f1f0eb",
+                anchor="w", wraplength=195, justify="left",
+            )
+            self.recentes_vazio.pack(fill="x", padx=10, pady=4)
+            return
+        for item in recentes[:20]:
+            title = item.get("title") or "Nova conversa"
+            button = tk.Button(
+                self.recentes_frame, text=title, anchor="w", relief="flat",
+                bg="#f1f0eb", activebackground="#e9e7e1", fg="#4f4d47",
+                font=("Segoe UI", 8), cursor="hand2", padx=8, pady=4,
+                command=lambda cid=item["conversation_id"]: self.abrir_conversa(cid),
+            )
+            button.pack(fill="x", pady=1)
+            button.bind("<Double-Button-1>", lambda evento, cid=item["conversation_id"]: self.renomear_conversa(cid))
+            button.bind("<Button-3>", lambda evento, cid=item["conversation_id"]: self._menu_conversa(evento, cid))
+
+    def _menu_conversa(self, evento, conversation_id):
+        menu = tk.Menu(self.root, tearoff=False)
+        menu.add_command(label="Renomear", command=lambda: self.renomear_conversa(conversation_id))
+        menu.add_command(label="Excluir", command=lambda: self.excluir_conversa(conversation_id))
+        menu.tk_popup(evento.x_root, evento.y_root)
+
+    def abrir_conversa(self, conversation_id):
+        def load():
+            try:
+                conversation = self.conversation_store.load(conversation_id)
+                self.root.after(0, lambda: self._aplicar_conversa_carregada(conversation))
+            except Exception:
+                logging.exception("Falha ao abrir conversa %s", conversation_id)
+        self.persistence_executor.submit(load)
+
+    def _aplicar_conversa_carregada(self, conversation):
+        self.chat.configure(state="normal")
+        self.chat.delete("1.0", "end")
+        self.chat.configure(state="disabled")
+        with self._conversation_message_lock:
+            self.conversation_id = conversation.conversation_id
+            self.conversation_messages = [
+                {"author": message.author, "content": message.content}
+                for message in conversation.messages
+            ]
+            self._conversation_message_keys = {
+                (conversation.conversation_id, item["author"], item["content"])
+                for item in self.conversation_messages
+            }
+        self.chat_visible = True
+        self.boas_vindas.place_forget()
+        for message in conversation.messages:
+            self._render_message(message.author, message.content)
+        with self.contexto_intencoes_lock:
+            self.contexto_intencoes.clear()
+        self.atualizar_status("Conversa carregada")
+
+    def renomear_conversa(self, conversation_id):
+        try:
+            atual = self.conversation_store.load(conversation_id, include_deleted=True)
+        except Exception:
+            return
+        title = simpledialog.askstring("Renomear conversa", "Novo nome:", initialvalue=atual.title, parent=self.root)
+        if title is None:
+            return
+        future = self.persistence_executor.submit(self.conversation_store.rename, conversation_id, title)
+        future.add_done_callback(lambda _: self.root.after(0, self.atualizar_conversas_recentes))
+
+    def excluir_conversa(self, conversation_id):
+        if not messagebox.askyesno("Excluir conversa", "Mover esta conversa para a lixeira?", parent=self.root):
+            return
+        future = self.persistence_executor.submit(self.conversation_store.delete, conversation_id)
+        future.add_done_callback(lambda _: self.root.after(0, self.atualizar_conversas_recentes))
+        if conversation_id == getattr(self, "conversation_id", None):
+            self.nova_conversa()
+
+    def _render_message(self, autor, mensagem):
         if self.chat_visible:
             self.boas_vindas.place_forget()
             self.chat_visible = False
-
         self.chat.configure(state="normal")
-        if autor == ("VOC" + chr(202)):
-            nome = "Voc" + chr(234)
-            tag_autor = "autor_usuario"
+        if autor.casefold() in {"voc", "você", "voce", "user", "usuário", "usuario"}:
+            nome, tag_autor = "Voc" + chr(234), "autor_usuario"
         else:
-            nome = "Jarvis"
-            tag_autor = "autor_jarvis"
-
+            nome, tag_autor = "Jarvis", "autor_jarvis"
         self.chat.insert("end", nome + "\n", tag_autor)
         self.chat.insert("end", str(mensagem) + "\n", "mensagem")
         self.chat.see("end")
         self.chat.configure(state="disabled")
+
+    def adicionar_mensagem(self, autor, mensagem):
+        logging.info("TEXTO | %s", mensagem)
+        if not hasattr(self, "conversation_store"):
+            return self._render_message(autor, mensagem)
+        conversation_id = self._ensure_conversation()
+        canonical_author = "user" if autor.casefold() in {"voc", "você", "voce", "user", "usuário", "usuario"} else "assistant"
+        content = str(mensagem)
+        key = (conversation_id, canonical_author, content)
+        with self._conversation_message_lock:
+            if key in self._conversation_message_keys:
+                return
+            self._conversation_message_keys.add(key)
+            self.conversation_messages.append({"author": canonical_author, "content": content})
+        self._render_message(autor, content)
+        self._persist_message_async(conversation_id, canonical_author, content, str(uuid.uuid4()))
+
+    def _perguntar_com_contexto(self, texto):
+        lock = getattr(self, "_conversation_message_lock", None)
+        if lock is None:
+            return perguntar(texto)
+        with lock:
+            messages = list(getattr(self, "conversation_messages", []))
+        if not messages:
+            return perguntar(texto)
+        selected = []
+        first_user = next((item for item in messages if item["author"] == "user"), None)
+        if first_user:
+            selected.append(first_user)
+        for item in reversed(messages):
+            if item not in selected and len(selected) < 24:
+                selected.append(item)
+        selected_ids = {id(item) for item in selected}
+        selected = [item for item in messages if id(item) in selected_ids]
+        linhas, total = [], 0
+        for item in selected:
+            if linhas and total + len(item["content"]) > 9000:
+                continue
+            papel = "Usuário" if item["author"] == "user" else "Jarvis"
+            linhas.append(f"{papel}: {item['content']}")
+            total += len(item["content"])
+        contexto = "\n".join(linhas)
+        memorias = []
+        try:
+            memorias = self.memory_store.search(texto, limit=4)
+        except Exception:
+            logging.exception("Falha ao recuperar memórias contextuais")
+        memoria_texto = "\n".join(
+            f"- ({item.get('kind', 'information')}) {item['content']}"
+            for item in memorias
+        ) or "Nenhuma memória permanente relevante encontrada."
+        return perguntar(
+            f"Histórico recente da conversa:\n{contexto}\n\n"
+            f"Memórias permanentes relevantes:\n{memoria_texto}\n\n"
+            f"Mensagem atual do usuário:\n{texto}"
+        )
 
     # ======================================================
     # TEXTO
@@ -505,12 +691,484 @@ class JarvisInterface:
     # PROCESSAR TEXTO
     # ======================================================
 
+    def _registrar_tarefa(self, texto, interpretacao):
+        tarefa, criada = self.task_manager.create(texto)
+        if not criada:
+            return tarefa, False
+        if interpretacao.intent == "sequence":
+            etapas = [acao.to_dict() for acao in interpretacao.actions]
+        elif interpretacao.is_action:
+            etapas = [interpretacao.to_dict()]
+        else:
+            etapas = []
+        self.task_manager.interpret(tarefa.task_id, interpretacao.to_dict(), etapas)
+        with self.contexto_intencoes_lock:
+            self.contexto_intencoes.set_active_task(tarefa.task_id)
+        return self.task_manager.get(tarefa.task_id), True
+
+    @staticmethod
+    def _intent_from_task_step(step):
+        dados = step.intent
+        return Intent(
+            intent=dados.get("intent", "unknown"),
+            category=dados.get("category", "other"),
+            application=dados.get("application"),
+            entities=dict(dados.get("entities") or {}),
+            language=dados.get("language", "pt-BR"),
+            confidence=dados.get("confidence", 0.0),
+            requires_clarification=dados.get("requires_clarification", False),
+            is_action=dados.get("is_action", True),
+            canonical_command=dados.get("canonical_command"),
+            reason=dados.get("reason"),
+        )
+
+    @staticmethod
+    def _pergunta_da_etapa(intent):
+        if intent.reason == "missing_track":
+            return "Qual música você quer tocar?"
+        if intent.reason in {"missing_platform", "missing_track_or_platform"}:
+            return "Em qual aplicativo você quer tocar essa música: Spotify ou YouTube?"
+        if intent.reason == "generic_track":
+            return "Você quer escolher uma música ou continuar a reprodução atual?"
+        return "Que informação falta para eu continuar?"
+
+    @staticmethod
+    def _resultado_indica_falha(resultado):
+        if resultado is None or resultado is False:
+            return True
+        if not isinstance(resultado, str):
+            return False
+        texto = resultado.strip().casefold()
+        if texto.startswith(("pesquisa concluida:", "consulta de unidades concluida:")):
+            return False
+        return texto.startswith((
+            "erro:", "erro ao", "error:", "error while", "failed:", "failed to",
+            "falha:", "falha ao", "não foi possível", "nao foi possivel",
+            "não consegui", "nao consegui", "exception:",
+        )) or any(marker in texto for marker in (
+            "não consegui", "nao consegui", "não encontrei", "nao encontrei",
+            "não reconheci", "nao reconheci", "não está em execução", "nao esta em execucao",
+            "ainda há janela", "ainda ha janela", "não localizei", "nao localizei",
+            "não confirmei", "nao confirmei", "disponível somente no perfil",
+            "disponivel somente no perfil", "dispositivo de áudio", "dispositivo de audio",
+            "não está aberto", "nao esta aberto", "não está em execução", "nao esta em execucao",
+            "não vou encerrar", "nao vou encerrar", "não encerrei", "nao encerrei",
+        ))
+
+    @staticmethod
+    def _eh_pedido_de_confirmacao(resultado):
+        if not isinstance(resultado, str):
+            return False
+        texto = resultado.casefold()
+        return "confirma" in texto and ("responda sim" in texto or "yes or no" in texto or "confirm" in texto)
+
+    def _limpar_confirmacao_pendente(self, tarefa, perfil):
+        if perfil == "Público" or not tarefa:
+            return
+        if any(step.awaiting_confirmation for step in tarefa.steps):
+            # A resposta negativa limpa a confirmação global legada sem executar
+            # a operação que estava aguardando consentimento.
+            executar_comando("não")
+
+    def _executar_etapas_da_tarefa(self, task_id, perfil, indices=None):
+        tarefa = self.task_manager.get(task_id)
+        if tarefa is None:
+            return "Não encontrei essa tarefa."
+        indices = list(range(len(tarefa.steps))) if indices is None else list(indices)
+        respostas = []
+        for index in indices:
+            with self.task_manager.execution_lock:
+                confirmation = self.task_manager.pending_confirmation()
+                if confirmation and confirmation[0].task_id != task_id:
+                    task_confirmation, _ = confirmation
+                    with self.contexto_intencoes_lock:
+                        self.contexto_intencoes.set_active_task(task_confirmation.task_id)
+                    respostas.append(task_confirmation.clarification or "Responda à confirmação pendente antes de iniciar outra ação.")
+                    break
+                tarefa = self.task_manager.get(task_id)
+                etapa = tarefa.steps[index]
+                if etapa.status == StepStatus.COMPLETED:
+                    continue
+                intent = self._intent_from_task_step(etapa)
+                if etapa.status == StepStatus.WAITING_INFO or not etapa.command:
+                    pergunta = tarefa.clarification or self._pergunta_da_etapa(intent)
+                    self.task_manager.wait_for_info(task_id, pergunta, index)
+                    with self.contexto_intencoes_lock:
+                        self.contexto_intencoes.ask(intent)
+                    respostas.append(pergunta)
+                    break
+                if not self.task_manager.start_step(task_id, index):
+                    respostas.append("Essa etapa já está em execução ou não está pronta para ser retomada.")
+                    break
+                try:
+                    texto_execucao = etapa.resume_text or etapa.command
+                    resultado = (
+                        executar_comando_publico(texto_execucao)
+                        if perfil == "Público"
+                        else executar_comando(texto_execucao)
+                    )
+                    if self._eh_pedido_de_confirmacao(resultado):
+                        self.task_manager.wait_for_confirmation(task_id, resultado, index)
+                        respostas.append(str(resultado))
+                        break
+                    if self._resultado_indica_falha(resultado):
+                        mensagem_erro = f"Nenhum executor confirmou a etapa: {etapa.command}"
+                        detalhe = resultado if resultado else mensagem_erro
+                        self.task_manager.fail_step(task_id, index, str(detalhe))
+                        respostas.append(mensagem_erro)
+                        break
+                    self.task_manager.complete_step(task_id, index, resultado)
+                    if intent.application:
+                        self.task_manager.add_reference(task_id, intent.application, intent.application)
+                    for name, value in intent.entities.items():
+                        if isinstance(value, (str, int, float)):
+                            self.task_manager.add_reference(task_id, str(value), f"{name}:{intent.application or ''}")
+                    with self.contexto_intencoes_lock:
+                        if self.contexto_intencoes.active_task_id == task_id:
+                            self.contexto_intencoes.remember(intent)
+                    respostas.append(str(resultado))
+                except Exception as erro:
+                    self.task_manager.fail_step(task_id, index, str(erro))
+                    raise
+        return "\n".join(respostas) or "A tarefa já foi concluída."
+
     def processar_texto(self, texto, perfil=None):
+        task_id = None
         try:
             perfil = perfil or self.perfil_atual
+            with self.contexto_intencoes_lock:
+                contexto_expirou = self.contexto_intencoes.expire_if_stale()
+                task_expirada = self.contexto_intencoes.expired_task_id if contexto_expirou else None
+                interpretacao = self.contexto_intencoes.resolve(texto)
+            if task_expirada:
+                tarefa_expirada = self.task_manager.get(task_expirada)
+                if tarefa_expirada and tarefa_expirada.status in {TaskStatus.WAITING_INFO, TaskStatus.INTERPRETED}:
+                    self._limpar_confirmacao_pendente(tarefa_expirada, perfil)
+                    self.task_manager.cancel(task_expirada, "conversation context expired")
+            intent_log = interpretacao.to_dict()
+            if interpretacao.category == "memory":
+                intent_log["entities"] = {
+                    key: value
+                    for key, value in interpretacao.entities.items()
+                    if key != "value"
+                }
+            logging.info("INTENT | %s", intent_log)
+
+            pending_confirmation = self.task_manager.pending_confirmation()
+            task_with_confirmation, confirmation_step = pending_confirmation or (None, None)
+            if task_with_confirmation and confirmation_step:
+                task_id = task_with_confirmation.task_id
+                with self.contexto_intencoes_lock:
+                    self.contexto_intencoes.set_active_task(task_id)
+                answer = normalizar_texto(texto)
+                if answer in {"sim", "confirmo", "confirmar", "pode", "pode sim", "pode fazer", "fazer"}:
+                    with self.task_manager.execution_lock:
+                        _, step_index = self.task_manager.approve_confirmation(task_id, answer)
+                        resposta = self._executar_etapas_da_tarefa(task_id, perfil, [step_index])
+                elif answer in {"não", "nao", "cancela", "cancele", "cancelar", "cancela essa parte", "cancel this part", "cancel that part", "deixa", "never mind", "nevermind"}:
+                    with self.task_manager.execution_lock:
+                        resultado_cancelamento = executar_comando(texto) if perfil != "Público" else None
+                        self.task_manager.cancel(task_id, "user declined confirmation", step_index=confirmation_step.index)
+                    with self.contexto_intencoes_lock:
+                        self.contexto_intencoes.pending = None
+                        self.contexto_intencoes.set_active_task(None)
+                    resposta = resultado_cancelamento or "Operação cancelada."
+                else:
+                    resposta = task_with_confirmation.clarification or "Responda sim ou não para continuar."
+                self.root.after(0, lambda r=resposta: self.adicionar_mensagem("JARVIS", r))
+                with self.tts_lock:
+                    falar(resposta)
+                return
+
+            pending_memory = getattr(self, "pending_memory_action", None)
+            if pending_memory:
+                answer = normalizar_texto(texto)
+                affirmative = answer in {"sim", "confirmo", "confirmar", "pode", "pode sim", "pode fazer", "fazer"}
+                negative = answer in {"nao", "não", "cancela", "cancelar", "never mind", "nevermind"}
+                if affirmative:
+                    try:
+                        if pending_memory["operation"] == "save":
+                            item = self.memory_store.remember(
+                                pending_memory["candidate"].content,
+                                kind=pending_memory["candidate"].kind,
+                                project=pending_memory["candidate"].project,
+                                source_conversation_id=getattr(self, "conversation_id", None),
+                                tags=pending_memory["candidate"].tags,
+                                authorized=True,
+                            )
+                            resposta = "Memória salva." if item else "Não consegui salvar essa memória."
+                        else:
+                            resposta = "Memória esquecida." if self.memory_store.forget(pending_memory["memory_id"]) else "Essa memória já não estava salva."
+                    except Exception:
+                        logging.exception("Falha ao concluir operação de memória")
+                        resposta = "Não consegui concluir a alteração da memória."
+                    self.pending_memory_action = None
+                elif negative:
+                    self.pending_memory_action = None
+                    resposta = "Não salvei nem removi essa memória."
+                else:
+                    resposta = "Responda sim ou não para confirmar essa alteração de memória."
+                self.root.after(0, lambda r=resposta: self.adicionar_mensagem("JARVIS", r))
+                with self.tts_lock:
+                    falar(resposta)
+                return
+
+            memory_intelligence = getattr(self, "memory_intelligence", None)
+            memory_store = getattr(self, "memory_store", None)
+            if memory_intelligence and memory_store and perfil != "Público":
+                forget_query = memory_intelligence.forget_query(texto)
+                if forget_query:
+                    matches = memory_store.search(forget_query, limit=2)
+                    if not matches:
+                        resposta = "Não encontrei uma memória correspondente para esquecer."
+                    elif len(matches) > 1:
+                        resposta = "Encontrei mais de uma memória correspondente. Seja mais específico."
+                    else:
+                        self.pending_memory_action = {"operation": "forget", "memory_id": matches[0]["memory_id"]}
+                        resposta = f"Encontrei esta memória: {matches[0]['content']}. Confirma que devo esquecê-la? Responda sim ou não."
+                    self.root.after(0, lambda r=resposta: self.adicionar_mensagem("JARVIS", r))
+                    with self.tts_lock:
+                        falar(resposta)
+                    return
+                candidate = memory_intelligence.extract(texto)
+                if candidate:
+                    self.pending_memory_action = {"operation": "save", "candidate": candidate}
+                    resposta = f"Posso salvar esta informação como memória permanente: {candidate.content}? Responda sim ou não."
+                    self.root.after(0, lambda r=resposta: self.adicionar_mensagem("JARVIS", r))
+                    with self.tts_lock:
+                        falar(resposta)
+                    return
+
+            if (
+                interpretacao.category == "memory"
+                and interpretacao.intent.endswith("preference")
+            ) or interpretacao.intent == "list_preferences":
+                if perfil == "Público":
+                    resposta = "Preferências pessoais só podem ser consultadas ou alteradas no perfil privado."
+                    self.root.after(0, lambda r=resposta: self.adicionar_mensagem("JARVIS", r))
+                    return
+                tarefa, criada = self.task_manager.create(texto)
+                task_id = tarefa.task_id
+                if not criada:
+                    resposta = "Esse pedido de preferência já está sendo processado."
+                else:
+                    self.task_manager.interpret(task_id, interpretacao.to_dict(), [])
+                    with self.contexto_intencoes_lock:
+                        self.contexto_intencoes.set_active_task(task_id)
+                    operation = interpretacao.entities.get("operation")
+                    key = interpretacao.entities.get("key")
+                    if operation == "save":
+                        value = interpretacao.entities["value"]
+                        self.preference_store.save(key, value, authorized=True)
+                        resposta = f"Preferência de {key} salva."
+                    elif operation == "forget":
+                        resposta = (
+                            f"Preferência de {key} esquecida."
+                            if self.preference_store.forget(key)
+                            else f"Não havia preferência de {key} salva."
+                        )
+                    elif operation == "get":
+                        value = self.preference_store.get(key)
+                        resposta = f"Sua preferência de {key} é {value}." if value is not None else f"Não há preferência de {key} salva."
+                    else:
+                        preferences = self.preference_store.list()
+                        resposta = (
+                            "Preferências salvas: "
+                            + "; ".join(f"{name}: {value}" for name, value in preferences.items())
+                            if preferences
+                            else "Você ainda não salvou preferências."
+                        )
+                    self.task_manager.complete_without_actions(task_id, resposta)
+                self.root.after(0, lambda r=resposta: self.adicionar_mensagem("JARVIS", r))
+                with self.tts_lock:
+                    falar(resposta)
+                return
+
+            if interpretacao.intent == "cancel_task":
+                with self.contexto_intencoes_lock:
+                    active_id = self.contexto_intencoes.active_task_id
+                tarefa = self.task_manager.get(active_id) if active_id else None
+                if tarefa and tarefa.status not in {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED}:
+                    pending = next((step.index for step in reversed(tarefa.steps) if step.status == StepStatus.WAITING_INFO), None)
+                    try:
+                        self._limpar_confirmacao_pendente(tarefa, perfil)
+                        self.task_manager.cancel(active_id, "cancelled by user", step_index=pending)
+                        resposta = "A parte pendente foi cancelada; as etapas concluídas foram preservadas."
+                    except ValueError:
+                        resposta = "A etapa atual já começou e não pode ser interrompida com segurança."
+                else:
+                    resposta = "Não há tarefa pendente para cancelar."
+                with self.contexto_intencoes_lock:
+                    self.contexto_intencoes.pending = None
+                    self.contexto_intencoes.set_active_task(None)
+                self.root.after(0, lambda r=resposta: self.adicionar_mensagem("JARVIS", r))
+                return
+
+            if interpretacao.intent == "resume_task":
+                with self.contexto_intencoes_lock:
+                    active_id = self.contexto_intencoes.active_task_id
+                tarefa = self.task_manager.get(active_id) if active_id else None
+                if not tarefa:
+                    resposta = "Não encontrei uma tarefa interrompida nesta conversa."
+                elif tarefa.status == TaskStatus.WAITING_INFO:
+                    resposta = tarefa.clarification or "Ainda falta uma informação para continuar."
+                elif tarefa.status == TaskStatus.FAILED:
+                    pendentes = self.task_manager.recover(active_id)
+                    task_id = active_id
+                    resposta = self._executar_etapas_da_tarefa(active_id, perfil, pendentes)
+                elif tarefa.status == TaskStatus.INTERPRETED:
+                    pendentes = [step.index for step in tarefa.steps if step.status != StepStatus.COMPLETED]
+                    task_id = active_id
+                    resposta = self._executar_etapas_da_tarefa(active_id, perfil, pendentes)
+                elif tarefa.status == TaskStatus.RUNNING:
+                    resposta = "Essa tarefa ainda está em execução."
+                else:
+                    resposta = "A última tarefa já foi concluída."
+                self.root.after(0, lambda r=resposta: self.adicionar_mensagem("JARVIS", r))
+                with self.tts_lock:
+                    falar(resposta)
+                return
+
+            if interpretacao.intent == "correction":
+                with self.contexto_intencoes_lock:
+                    active_id = self.contexto_intencoes.active_task_id
+                tarefa = self.task_manager.get(active_id) if active_id else None
+                if tarefa:
+                    self.task_manager.record_correction(active_id, texto)
+                    if tarefa.status == TaskStatus.WAITING_INFO:
+                        resposta = (
+                            "Qual é a outra música ou referência?"
+                            if interpretacao.reason == "ambiguous_alternative"
+                            else "O que você quer mudar na etapa pendente?"
+                        )
+                        pending_index = next((step.index for step in reversed(tarefa.steps) if step.status == StepStatus.WAITING_INFO), None)
+                        self.task_manager.wait_for_info(active_id, resposta, pending_index)
+                    else:
+                        resposta = "Entendi. Qual parte você quer alterar?"
+                else:
+                    resposta = "Entendi. O que você queria que eu fizesse diferente?"
+                self.root.after(0, lambda r=resposta: self.adicionar_mensagem("JARVIS", r))
+                return
+
+            if interpretacao.intent == "sequence":
+                tarefa, criada = self._registrar_tarefa(texto, interpretacao)
+                task_id = tarefa.task_id
+                if not criada:
+                    resposta = (
+                        tarefa.clarification
+                        or "Esse pedido já está em andamento; não vou repetir as etapas."
+                    )
+                else:
+                    resposta = self._executar_etapas_da_tarefa(task_id, perfil)
+                self.root.after(0, lambda r=resposta: self.adicionar_mensagem("JARVIS", r))
+                with self.tts_lock:
+                    falar(resposta)
+                return
+
+            if interpretacao.requires_clarification:
+                mensagens = {
+                    "missing_track_or_platform": "Você quer tocar uma música específica? Diga o nome ou escolha Spotify/YouTube.",
+                    "missing_track": "Qual música você quer tocar?",
+                    "missing_platform": "Em qual aplicativo você quer tocar essa música: Spotify ou YouTube?",
+                    "generic_track": "Você quer escolher uma música ou continuar a reprodução atual?",
+                    "missing_app_context": "Qual aplicativo você quer que eu abra novamente?",
+                    "ambiguous_sequence": "Entendi mais de uma ação, mas uma etapa ficou ambígua. Pode reformular em ações separadas?",
+                    "ambiguous_reference": "A que aplicativo, item ou ação você está se referindo?",
+                    "app_mention_no_action": "O que você quer fazer no Spotify: abrir, tocar ou pesquisar?",
+                    "context_repeat": "Não encontrei uma ação anterior para repetir.",
+                    "ask_what_to_correct": "Tudo bem. O que você queria que eu fizesse?",
+                    "ambiguous_alternative": "Qual é a outra música? Diga o título ou artista.",
+                    "no_music_context": (
+                        "O que você quer avançar?"
+                        if interpretacao.intent == "next_track"
+                        else "O que você quer que eu pare?"
+                    ),
+                }
+                # Se a resposta completa a etapa pendente, reaproveita a tarefa
+                # existente e só libera essa etapa para execução.
+                with self.contexto_intencoes_lock:
+                    active_id = self.contexto_intencoes.active_task_id
+                active_task = self.task_manager.get(active_id) if active_id else None
+                if active_task and active_task.status == TaskStatus.WAITING_INFO:
+                    pending_index = next((step.index for step in reversed(active_task.steps) if step.status == StepStatus.WAITING_INFO), None)
+                    resposta = mensagens.get(interpretacao.reason, "Preciso de mais detalhes para continuar.")
+                    self.task_manager.wait_for_info(active_id, resposta, pending_index)
+                    task_id = active_id
+                    with self.contexto_intencoes_lock:
+                        self.contexto_intencoes.ask(interpretacao)
+                else:
+                    tarefa, criada = self._registrar_tarefa(texto, interpretacao)
+                    task_id = tarefa.task_id
+                    resposta = mensagens.get(interpretacao.reason, "Preciso de mais detalhes para fazer isso com segurança.")
+                    if interpretacao.is_action and tarefa.steps:
+                        index = next((step.index for step in tarefa.steps if step.status == StepStatus.WAITING_INFO), None)
+                        self.task_manager.wait_for_info(task_id, resposta, index)
+                        with self.contexto_intencoes_lock:
+                            self.contexto_intencoes.ask(interpretacao)
+                    elif criada:
+                        self.task_manager.wait_for_info(task_id, resposta)
+                self.root.after(0, lambda r=resposta: self.adicionar_mensagem("JARVIS", r))
+                return
+
+            if interpretacao.is_action:
+                # Uma resposta que completa a etapa pendente retoma o mesmo ID
+                # e executa somente essa etapa; etapas concluídas ficam intactas.
+                with self.contexto_intencoes_lock:
+                    active_id = self.contexto_intencoes.active_task_id
+                active_task = self.task_manager.get(active_id) if active_id else None
+                if (
+                    interpretacao.category == "music"
+                    and active_task
+                    and active_task.status == TaskStatus.WAITING_INFO
+                ):
+                    tarefa, index = self.task_manager.fulfill_pending(active_id, texto, interpretacao.to_dict())
+                    task_id = tarefa.task_id
+                    resposta = self._executar_etapas_da_tarefa(task_id, perfil, [index])
+                else:
+                    tarefa, criada = self._registrar_tarefa(texto, interpretacao)
+                    task_id = tarefa.task_id
+                    resposta = (
+                        self._executar_etapas_da_tarefa(task_id, perfil)
+                        if criada
+                        else tarefa.clarification or "Esse pedido já está em andamento; não vou repetir as etapas."
+                    )
+                self.root.after(0, lambda r=resposta: self.adicionar_mensagem("JARVIS", r))
+                self.atualizar_estado("🔊 FALANDO")
+                with self.tts_lock:
+                    falar(resposta)
+                return
+
+            if interpretacao.reason in {"negation", "hypothetical_language"}:
+                resposta = "Entendi, não vou executar essa ação."
+                self.root.after(0, lambda r=resposta: self.adicionar_mensagem("JARVIS", r))
+                return
+
+            if interpretacao.intent in {"statement", "suggestion"}:
+                resposta = (
+                    "Entendi, vou levar essa preferência em conta nesta conversa."
+                    if interpretacao.reason == "preference_or_habit"
+                    else "Entendi. Se quiser que eu faça isso, é só pedir diretamente."
+                )
+                self.root.after(0, lambda r=resposta: self.adicionar_mensagem("JARVIS", r))
+                return
+
+            texto_execucao = (
+                interpretacao.canonical_command
+                if interpretacao.is_action and interpretacao.canonical_command
+                else texto
+            )
+
+            if interpretacao.intent == "question":
+                self.atualizar_estado("🧠 PENSANDO")
+                resposta = self._perguntar_com_contexto(texto)
+                self.root.after(0, lambda r=resposta: self.adicionar_mensagem("JARVIS", r))
+                with self.tts_lock:
+                    falar(resposta)
+                return
+
             if perfil == "Público":
-                resultado = executar_comando_publico(texto)
-                resposta = resultado if resultado else perguntar(texto)
+                resultado = executar_comando_publico(texto_execucao)
+                resposta = resultado if resultado else self._perguntar_com_contexto(texto)
 
                 self.root.after(
                     0,
@@ -521,7 +1179,7 @@ class JarvisInterface:
                     falar(resposta)
                 return
 
-            comando_aula = classificar_comando_aula(texto)
+            comando_aula = classificar_comando_aula(normalizar_texto(texto_execucao))
 
             if comando_aula == "iniciar":
                 if self.gravacao_aula_thread is not None and self.gravacao_aula_thread.is_alive():
@@ -545,7 +1203,7 @@ class JarvisInterface:
                     self.gravacao_aula_thread.join(timeout=15)
                     caminho = r"C:\Users\User\Downloads\Assistente\aula_teams.wav"
                     transcricao = transcrever(caminho)
-                    resumo = perguntar(
+                    resumo = self._perguntar_com_contexto(
                         "Você é um assistente acadêmico brasileiro. "
                         "Resuma esta aula em português do Brasil, em tópicos, conceitos e tarefas.\n\n"
                         f"TRANSCRIÇÃO:\n{transcricao}"
@@ -562,15 +1220,18 @@ class JarvisInterface:
 
             self.atualizar_estado("⚙️ EXECUTANDO")
 
-            resultado = executar_comando(texto)
+            resultado = executar_comando(texto_execucao)
 
             if resultado:
+                if interpretacao.is_action:
+                    with self.contexto_intencoes_lock:
+                        self.contexto_intencoes.remember(interpretacao)
                 logging.info("COMANDO | %s | RESULTADO | %s", texto, resultado)
                 resposta = resultado
             else:
                 logging.info("QWEN | %s", texto)
                 self.atualizar_estado("🧠 PENSANDO")
-                resposta = perguntar(texto)
+                resposta = self._perguntar_com_contexto(texto)
 
             self.root.after(
                 0,
@@ -583,6 +1244,10 @@ class JarvisInterface:
                 falar(resposta)
 
         except Exception as erro:
+            if task_id:
+                tarefa = self.task_manager.get(task_id)
+                if tarefa and tarefa.status not in {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED}:
+                    self.task_manager.fail(task_id, str(erro))
             mensagem = f"Erro ao processar comando:\n{erro}"
             self.root.after(0, lambda: self.adicionar_mensagem("JARVIS", mensagem))
             self.atualizar_estado("🔴 ERRO")
@@ -667,7 +1332,7 @@ class JarvisInterface:
                 f"TRANSCRIÇÃO:\n{texto}"
             )
 
-            resumo = perguntar(prompt)
+            resumo = self._perguntar_com_contexto(prompt)
 
             self.root.after(
                 0,

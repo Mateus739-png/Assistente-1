@@ -1,34 +1,86 @@
+import logging
+import math
+from numbers import Real
+
 from pycaw.pycaw import AudioUtilities
 
 
+logger = logging.getLogger(__name__)
+
+
+class AudioControlError(RuntimeError):
+    """Falha segura de acesso ao dispositivo principal de áudio do Windows."""
+
+
+def _validar_numero(valor, nome="volume"):
+    if isinstance(valor, bool) or not isinstance(valor, Real) or not math.isfinite(float(valor)):
+        raise ValueError(f"{nome} precisa ser um número finito.")
+    return float(valor)
+
+
 def obter_dispositivo():
-    dispositivos = AudioUtilities.GetSpeakers()
-    return dispositivos.EndpointVolume
+    try:
+        dispositivos = AudioUtilities.GetSpeakers()
+        endpoint = dispositivos.EndpointVolume
+        if endpoint is None:
+            raise RuntimeError("O dispositivo principal não possui endpoint de volume.")
+        return endpoint
+    except Exception as erro:
+        logger.exception("Falha ao localizar dispositivo principal de áudio")
+        raise AudioControlError("O dispositivo de áudio principal está indisponível.") from erro
+
+
+def _ler_volume(endpoint):
+    try:
+        escalar = float(endpoint.GetMasterVolumeLevelScalar())
+        if not math.isfinite(escalar):
+            raise ValueError("O dispositivo retornou um volume inválido.")
+        escalar = max(0.0, min(1.0, escalar))
+        return round(escalar * 100)
+    except Exception as erro:
+        logger.exception("Falha ao ler o volume principal do Windows")
+        raise AudioControlError("Não consegui verificar o volume do Windows.") from erro
 
 
 def obter_volume():
     volume = obter_dispositivo()
-    nivel = volume.GetMasterVolumeLevelScalar()
-    return round(nivel * 100)
+    return _ler_volume(volume)
 
 
 def definir_volume(valor):
-    valor = max(0, min(100, valor))
-
+    solicitado = _validar_numero(valor)
+    valor = round(max(0.0, min(100.0, solicitado)))
     volume = obter_dispositivo()
-    volume.SetMasterVolumeLevelScalar(valor / 100, None)
+    try:
+        volume.SetMasterVolumeLevelScalar(valor / 100, None)
+    except Exception as erro:
+        logger.exception("Falha ao definir o volume principal para %s%%", valor)
+        raise AudioControlError("Não consegui alterar o volume do Windows.") from erro
+    confirmado = _ler_volume(volume)
+    if abs(confirmado - valor) > 1:
+        logger.error("Volume solicitado %s%%, leitura após escrita %s%%", valor, confirmado)
+        raise AudioControlError("O Windows não confirmou o novo volume.")
+    return f"Volume agora em {confirmado}%."
 
-    return f"Volume definido para {valor}%."
 
-
-def aumentar_volume():
+def ajustar_volume(delta):
+    delta = _validar_numero(delta, "variação de volume")
     atual = obter_volume()
-    return definir_volume(min(100, atual + 10))
+    return definir_volume(max(0, min(100, atual + delta)))
 
 
-def diminuir_volume():
-    atual = obter_volume()
-    return definir_volume(max(0, atual - 10))
+def aumentar_volume(pontos=10):
+    pontos = _validar_numero(pontos, "aumento de volume")
+    if pontos < 0:
+        raise ValueError("O aumento precisa ser positivo.")
+    return ajustar_volume(pontos)
+
+
+def diminuir_volume(pontos=10):
+    pontos = _validar_numero(pontos, "redução de volume")
+    if pontos < 0:
+        raise ValueError("A redução precisa ser positiva.")
+    return ajustar_volume(-pontos)
 
 
 def falar_volume():
@@ -37,14 +89,30 @@ def falar_volume():
 
 def mutar_volume():
     volume = obter_dispositivo()
-    volume.SetMute(1, None)
-    return "Volume mutado."
+    try:
+        volume.SetMute(1, None)
+        if not bool(volume.GetMute()):
+            raise AudioControlError("O Windows não confirmou o mudo.")
+        return "Computador silenciado."
+    except AudioControlError:
+        raise
+    except Exception as erro:
+        logger.exception("Falha ao silenciar o volume principal")
+        raise AudioControlError("Não consegui silenciar o computador.") from erro
 
 
 def desmutar_volume():
     volume = obter_dispositivo()
-    volume.SetMute(0, None)
-    return "Volume desmutado."
+    try:
+        volume.SetMute(0, None)
+        if bool(volume.GetMute()):
+            raise AudioControlError("O Windows não confirmou a reativação do áudio.")
+        return "Som reativado."
+    except AudioControlError:
+        raise
+    except Exception as erro:
+        logger.exception("Falha ao reativar o volume principal")
+        raise AudioControlError("Não consegui reativar o som.") from erro
 
 
 # ==========================================================

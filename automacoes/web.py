@@ -4,29 +4,32 @@ import re
 import subprocess
 import time
 import ctypes
+import logging
 from urllib.parse import quote
+
+logger = logging.getLogger(__name__)
 
 
 def abrir_youtube():
-    webbrowser.open("https://www.youtube.com")
-    return "Abrindo o YouTube."
+    from .app_manager import abrir_aplicativo
+    return abrir_aplicativo("youtube")
 
 
 def abrir_google():
-    webbrowser.open("https://www.google.com")
-    return "Abrindo o Google."
+    from .app_manager import abrir_url_no_navegador
+    return abrir_url_no_navegador("https://www.google.com", "Google")
 
 
 def pesquisar_google(pesquisa):
     url = "https://www.google.com/search?q=" + quote(pesquisa)
-    webbrowser.open(url)
-    return f"Pesquisando {pesquisa} no Google."
+    from .app_manager import abrir_url_no_navegador
+    return abrir_url_no_navegador(url, f"pesquisa por {pesquisa} no Google")
 
 
 def pesquisar_youtube(pesquisa):
     url = "https://www.youtube.com/results?search_query=" + quote(pesquisa)
-    webbrowser.open(url)
-    return f"Pesquisando {pesquisa} no YouTube."
+    from .app_manager import abrir_url_no_navegador
+    return abrir_url_no_navegador(url, f"pesquisa por {pesquisa} no YouTube")
 
 
 def abrir_video_youtube(pesquisa):
@@ -61,21 +64,21 @@ def abrir_video_youtube(pesquisa):
             if candidato and "youtube.com/watch" in candidato:
                 link_video = candidato
                 break
-    except Exception as erro:
-        print(f"Erro ao localizar video no YouTube: {erro}")
+    except Exception:
+        logger.exception("Falha ao localizar vídeo no YouTube")
     finally:
         if navegador is not None:
             try:
                 navegador.quit()
-            except Exception as erro:
-                print(f"Erro ao encerrar a busca do YouTube: {erro}")
+            except Exception:
+                logger.exception("Falha ao encerrar a busca do YouTube")
 
     if link_video:
-        webbrowser.open(link_video)
-        return f"Abrindo o primeiro video encontrado para {pesquisa} no YouTube."
+        from .app_manager import abrir_url_no_navegador
+        return abrir_url_no_navegador(link_video, f"vídeo encontrado para {pesquisa} no YouTube")
 
-    webbrowser.open(url_busca)
-    return f"Nao consegui localizar um video automaticamente; abri a busca por {pesquisa}."
+    from .app_manager import abrir_url_no_navegador
+    return abrir_url_no_navegador(url_busca, f"busca por {pesquisa} no YouTube")
 
 
 def pesquisar_spotify(pesquisa):

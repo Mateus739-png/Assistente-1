@@ -3,6 +3,7 @@ from .apps import (
     abrir_steam,
     abrir_vscode,
     abrir_calculadora,
+    abrir_explorador,
     abrir_chrome,
     abrir_whatsapp,
     abrir_spotify,
@@ -53,6 +54,7 @@ from .sistema import (
 from .volume import (
     obter_volume,
     definir_volume,
+    ajustar_volume,
     aumentar_volume,
     diminuir_volume,
     falar_volume,
@@ -63,6 +65,7 @@ from .volume import (
     mutar_discord,
     desmutar_discord
 )
+from .local_executor import executar_comando_local
 
 from .bluetooth import (
     bluetooth_ligar,
@@ -107,6 +110,7 @@ from ia.qwen import (
     analisar_imagem
 )
 import re
+from .ingles import normalizar_comando_ingles
 
 from automacoes.alarmes import reconhecer_temporizador
 
@@ -131,7 +135,21 @@ def pedir_confirmacao(acao, descricao, dados=None):
     )
 
 def normalizar_texto(texto):
+    # A interpretação estruturada amplia a linguagem aceita e encaminha para
+    # os mesmos handlers legados; ela não executa ações por conta própria.
+    from .intents import interpret
+
+    interpretacao = interpret(texto)
+    if interpretacao.is_action and not interpretacao.requires_clarification:
+        if interpretacao.canonical_command:
+            texto = interpretacao.canonical_command
+        elif interpretacao.intent == "sequence":
+            texto = " e depois ".join(
+                acao.canonical_command for acao in interpretacao.actions
+            )
+
     texto = texto.lower().strip()
+    texto = normalizar_comando_ingles(texto)
     texto = re.sub(r"[.,!?;:]", "", texto)
 
     # Remove introduções comuns de fala antes de identificar a intenção.
@@ -257,6 +275,10 @@ def executar_comando(texto):
         # Nenhuma resposta clara: pedir confirmação
         return "Preciso que você responda sim ou não."
 
+    resultado_local = executar_comando_local(texto, perfil="privado")
+    if resultado_local is not None:
+        return resultado_local
+
     pedido_spotify = extrair_pedido_spotify(texto)
     if pedido_spotify is not None:
         acao_spotify, consulta_spotify = pedido_spotify
@@ -347,6 +369,15 @@ def executar_comando(texto):
     ):
         return desmutar_volume()
 
+    if "volume" in texto and any(palavra in texto for palavra in ["aumentar", "aumente", "subir", "suba"]):
+        return aumentar_volume()
+
+    if "volume" in texto and any(palavra in texto for palavra in ["diminuir", "diminua", "baixar", "baixe"]):
+        return diminuir_volume()
+
+    if "volume" in texto and any(palavra in texto for palavra in ["qual", "consultar", "falar", "verificar"]):
+        return falar_volume()
+
     # ==========================================================
     # PESQUISA NO YOUTUBE
     # ==========================================================
@@ -430,6 +461,11 @@ def executar_comando(texto):
     ):
         return abrir_chrome()
 
+    if "discord" in texto and any(
+        p in texto for p in ["abrir", "abra", "abre", "iniciar", "inicia"]
+    ):
+        return abrir_discord()
+
     # ==========================================================
     # STEAM
     # ==========================================================
@@ -443,6 +479,11 @@ def executar_comando(texto):
     ]
     if any(gatilho in texto for gatilho in gatilhos_steam):
         return abrir_steam()
+
+    if "rocket league" in texto and any(
+        p in texto for p in ["abrir", "abra", "abre", "iniciar", "inicia"]
+    ):
+        return abrir_rocket_league()
 
     # ==========================================================
     # ABRIR VS CODE
@@ -460,6 +501,11 @@ def executar_comando(texto):
         p in texto for p in ["abrir", "abra", "abre", "iniciar", "inicia"]
     ):
         return abrir_calculadora()
+
+    if "explorer" in texto and any(
+        p in texto for p in ["abrir", "abra", "abre", "iniciar", "inicia"]
+    ):
+        return abrir_explorador()
 
     # ==========================================================
     # ABRIR WHATSAPP
