@@ -44,6 +44,8 @@ def _format_search(results, *, query: str, locate: bool = False) -> str:
 
 def _execute_file_intent(intent: Intent, *, file_context: FileSearchContext | None = None):
     file_context = file_context or FILE_CONTEXT
+    if intent.requires_clarification:
+        return "Preciso de mais detalhes para pesquisar ou abrir esse arquivo com seguranca."
     if intent.intent == "cancel_file":
         file_context.clear()
         return "Operação de arquivo cancelada."
@@ -71,8 +73,9 @@ def _execute_file_intent(intent: Intent, *, file_context: FileSearchContext | No
             if result is None:
                 return "Não consegui identificar um resultado recente para localizar."
             return f"O caminho é {result.path}."
-        query = entities.get("query") or ""
-        record_type = "folder" if intent.intent == "search_folder" else None
+        query = entities.get("name") or entities.get("query") or ""
+        context_key = entities.get("filename") or entities.get("query") or query
+        record_type = entities.get("record_type") or ("folder" if intent.intent == "search_folder" else None)
         results = engine.search(
             query,
             extension=entities.get("extension"),
@@ -80,7 +83,15 @@ def _execute_file_intent(intent: Intent, *, file_context: FileSearchContext | No
             record_type=record_type,
             removable_only=bool(entities.get("removable_only")),
         )
-        file_context.remember(query, results)
+        file_context.remember(
+            context_key,
+            results,
+            scope=entities.get("scope"),
+            extension=entities.get("extension"),
+            record_type=record_type,
+            drive=entities.get("drive"),
+            removable_only=bool(entities.get("removable_only")),
+        )
         return _format_search(results, query=query, locate=intent.intent == "locate_file")
 
     if intent.intent in {"open_file", "open_folder"}:
@@ -107,25 +118,45 @@ def _execute_file_intent(intent: Intent, *, file_context: FileSearchContext | No
             if file_context.session is None:
                 return "Não há uma pesquisa recente válida para selecionar esse resultado."
             return "Não consegui identificar esse resultado. Escolha uma posição válida da pesquisa atual."
+        query = entities.get("name") or entities.get("query") or ""
+        context_key = entities.get("filename") or entities.get("query") or query
+        if result is None and context_key:
+            scope = entities.get("scope")
+            previous = file_context.results_for_query(
+                context_key,
+                scope=scope,
+                extension=entities.get("extension"),
+                record_type=entities.get("record_type") or ("folder" if intent.intent == "open_folder" else "file"),
+                drive=entities.get("drive"),
+                removable_only=bool(entities.get("removable_only")) if scope or entities.get("drive") else None,
+            )
+            if previous is not None:
+                if not previous and entities.get("use_previous_search"):
+                    return "Abertura nao realizada: a pesquisa anterior nao retornou um resultado disponivel."
+                if len(previous) != 1:
+                    return _format_search(previous, query=context_key)
+                result = previous[0]
         if result is None and entities.get("use_previous_search"):
             return "Abertura nao realizada: a pesquisa anterior nao retornou um resultado disponivel."
-        if result is None and entities.get("query"):
-            previous = file_context.results_for_query(entities["query"])
-            if previous is not None:
-                if len(previous) != 1:
-                    return _format_search(previous, query=entities["query"])
-                result = previous[0]
         if result is None:
-            query = entities.get("query") or ""
             results = engine.search(
                 query,
-                record_type="folder" if intent.intent == "open_folder" else None,
+                extension=entities.get("extension"),
+                record_type=entities.get("record_type") or ("folder" if intent.intent == "open_folder" else "file"),
                 drive=entities.get("drive"),
                 removable_only=bool(entities.get("removable_only")),
             )
-            file_context.remember(query, results)
+            file_context.remember(
+                context_key,
+                results,
+                scope=entities.get("scope"),
+                extension=entities.get("extension"),
+                record_type=entities.get("record_type") or ("folder" if intent.intent == "open_folder" else "file"),
+                drive=entities.get("drive"),
+                removable_only=bool(entities.get("removable_only")),
+            )
             if len(results) != 1:
-                return _format_search(results, query=query)
+                return _format_search(results, query=context_key)
             result = results[0]
         path = Path(result.path)
         if not path.exists() or not _drive_available(path):
@@ -144,7 +175,7 @@ def _execute_file_intent(intent: Intent, *, file_context: FileSearchContext | No
 def executar_intencao_local(intent: Intent, *, perfil="privado"):
     """Executa apenas categorias locais conhecidas; retorna None para outros domínios."""
     if intent.category == "file":
-        return _execute_file_intent(intent)
+        return _execute_file_intent(intent) or "Nao consegui executar essa operacao local de arquivo."
     if intent.category not in {"volume", "application"}:
         return None
     if intent.requires_clarification:
@@ -206,7 +237,7 @@ def executar_intencao_local(intent: Intent, *, perfil="privado"):
         return "A automação do aplicativo falhou; consulte o log técnico."
 
 
-def executar_comando_local(texto: str, *, perfil="privado"):
+def executar_comando_local(texto: str | Intent, *, perfil="privado"):
     """Interpreta e despacha automações determinísticas sem chamar a IA."""
-    intent = interpret(texto)
+    intent = texto if isinstance(texto, Intent) else interpret(texto)
     return executar_intencao_local(intent, perfil=perfil)

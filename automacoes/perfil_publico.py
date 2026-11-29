@@ -12,15 +12,28 @@ from .web import (
     extrair_consulta_video_youtube,
 )
 from . import normalizar_texto
-from .intents import interpret
+from .intents import Intent, interpret
 from .local_executor import executar_intencao_local
 
 
-def executar_comando_publico(texto):
+def executar_comando_publico(texto, *, intent=None):
     """Executa somente ações explícitas e não destrutivas do perfil público."""
-    texto = normalizar_texto(texto)
+    interpretacao = intent if isinstance(intent, Intent) else None
+    if isinstance(texto, Intent):
+        interpretacao = interpretacao or texto
+        texto = texto.canonical_command or ""
+    interpretacao = interpretacao or interpret(texto)
+    if interpretacao.category == "file":
+        return executar_intencao_local(interpretacao, perfil="publico") or "Nao consegui executar essa operacao local de arquivo."
+    if interpretacao.category == "sequence" and any(action.category == "file" for action in interpretacao.actions):
+        if all(action.category == "file" for action in interpretacao.actions):
+            return "\n".join(
+                str(executar_intencao_local(action, perfil="publico"))
+                for action in interpretacao.actions
+            )
+        return "Essa sequencia mistura operacoes de arquivo com outras acoes; envie as etapas separadamente para preservar o contexto."
 
-    interpretacao = interpret(texto)
+    texto = normalizar_texto(texto, intent=interpretacao)
     resultado_local = executar_intencao_local(interpretacao, perfil="publico")
     if resultado_local is not None:
         return resultado_local

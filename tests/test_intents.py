@@ -127,6 +127,29 @@ def test_open_app_regression_corpus_has_at_least_30_paraphrases():
         assert result.canonical_command == "abrir spotify", phrase
 
 
+def test_abro_is_a_natural_open_variation_for_known_apps():
+    for phrase, application in (
+        ("Abro Spotify", "spotify"),
+        ("Abro o Spotify", "spotify"),
+        ("Abra o Spotify", "spotify"),
+        ("Abrir Spotify", "spotify"),
+        ("Abro o navegador", "browser"),
+    ):
+        result = interpret(phrase)
+        assert result.intent == "open_app", phrase
+        assert result.application == application, phrase
+
+
+def test_abro_em_frase_nao_direta_nao_abre_aplicativo():
+    for phrase in (
+        "Eu abro o Spotify quando estudo.",
+        "Não abro o Spotify agora.",
+        "Talvez eu abro o navegador depois.",
+    ):
+        result = interpret(phrase)
+        assert result.intent != "open_app", phrase
+
+
 def test_music_control_regression_corpus_has_at_least_30_paraphrases():
     assert len(MUSIC_CONTROL_CORPUS) >= 30
     for phrase, expected_intent in MUSIC_CONTROL_CORPUS:

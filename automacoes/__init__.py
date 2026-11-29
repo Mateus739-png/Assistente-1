@@ -113,6 +113,7 @@ import re
 from .ingles import normalizar_comando_ingles
 
 from automacoes.alarmes import reconhecer_temporizador
+from .intents import Intent, interpret
 
 # ==========================================================
 # CONFIRMAÇÃO DE AÇÕES PERIGOSAS
@@ -134,19 +135,24 @@ def pedir_confirmacao(acao, descricao, dados=None):
         "Responda sim ou não."
     )
 
-def normalizar_texto(texto):
+def normalizar_texto(texto, *, intent=None):
     # A interpretação estruturada amplia a linguagem aceita e encaminha para
     # os mesmos handlers legados; ela não executa ações por conta própria.
-    from .intents import interpret
-
-    interpretacao = interpret(texto)
+    interpretacao = intent if isinstance(intent, Intent) else interpret(texto)
+    if interpretacao.category == "file" or (
+        interpretacao.category == "sequence"
+        and any(action.category == "file" for action in interpretacao.actions)
+    ):
+        return texto.strip()
     if interpretacao.is_action and not interpretacao.requires_clarification:
         if interpretacao.canonical_command:
             texto = interpretacao.canonical_command
         elif interpretacao.intent == "sequence":
-            texto = " e depois ".join(
-                acao.canonical_command for acao in interpretacao.actions
-            )
+            commands = [acao.canonical_command for acao in interpretacao.actions]
+            if all(isinstance(command, str) and command for command in commands):
+                texto = " e depois ".join(
+                    command for command in commands if isinstance(command, str) and command
+                )
 
     texto = texto.lower().strip()
     texto = normalizar_comando_ingles(texto)
@@ -220,12 +226,16 @@ def normalizar_texto(texto):
     return texto.strip()
 
 
-def executar_comando(texto):
+def executar_comando(texto, *, intent=None):
     global confirmacao_pendente
 
-    texto = normalizar_texto(texto)
+    estruturada = intent if isinstance(intent, Intent) else None
+    if isinstance(texto, Intent):
+        estruturada = estruturada or texto
+        texto = texto.canonical_command or ""
 
     if confirmacao_pendente is not None:
+        texto = normalizar_texto(texto)
 
         # Resposta afirmativa
         if any(
@@ -275,6 +285,16 @@ def executar_comando(texto):
         # Nenhuma resposta clara: pedir confirmação
         return "Preciso que você responda sim ou não."
 
+    estruturada = estruturada or interpret(texto)
+    if estruturada.category == "file":
+        return executar_comando_local(estruturada, perfil="privado") or "Nao consegui executar essa operacao local de arquivo."
+    if estruturada.category == "sequence" and any(action.category == "file" for action in estruturada.actions):
+        if all(action.category == "file" for action in estruturada.actions):
+            resultados = [executar_comando_local(action, perfil="privado") for action in estruturada.actions]
+            return "\n".join(str(result) for result in resultados if result is not None)
+        return "Essa sequencia mistura operacoes de arquivo com outras acoes; envie as etapas separadamente para preservar o contexto."
+
+    texto = normalizar_texto(texto, intent=estruturada)
     resultado_local = executar_comando_local(texto, perfil="privado")
     if resultado_local is not None:
         return resultado_local

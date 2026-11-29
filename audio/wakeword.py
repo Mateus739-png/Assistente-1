@@ -2,6 +2,7 @@ import sounddevice as sd
 import numpy as np
 import time
 from openwakeword.model import Model
+from audio.gravacao import obter_dispositivo_microfone, _validar_taxa_e_canais, AudioCaptureError
 
 SAMPLE_RATE = 16000
 CHUNK = 1280
@@ -23,57 +24,73 @@ def limpar_microfone(stream, segundos=1.5):
         stream.read(CHUNK)
 
 
-def detectar_wakeword():
+def detectar_wakeword(device=None):
 
     acertos = 0
 
     print("👂 Aguardando: Hey Jarvis...")
 
-    with sd.InputStream(
-        samplerate=SAMPLE_RATE,
-        channels=1,
-        dtype="int16",
-        blocksize=CHUNK
-    ) as stream:
+    try:
+        dispositivo = obter_dispositivo_microfone(device)
+        _validar_taxa_e_canais(dispositivo, 1, dtype="int16")
+    except AudioCaptureError as erro:
+        raise RuntimeError(f"Microfone indisponível para a palavra de ativação: {erro}") from erro
+    try:
+        stream_context = sd.InputStream(
+            samplerate=SAMPLE_RATE,
+            channels=1,
+            dtype="int16",
+            blocksize=CHUNK,
+            device=dispositivo,
+        )
+    except Exception as erro:
+        raise RuntimeError("Não foi possível abrir o microfone para a palavra de ativação.") from erro
 
-        # Descarta o áudio que ficou no buffer
-        limpar_microfone(stream, 1.5)
+    try:
+        with stream_context as stream:
 
-        # Reinicia o estado do modelo
-        model.reset()
+            # Descarta o áudio que ficou no buffer
+            limpar_microfone(stream, 1.5)
 
-        while True:
+            # Reinicia o estado do modelo
+            model.reset()
 
-            audio, _ = stream.read(CHUNK)
+            while True:
 
-            audio = np.squeeze(audio)
+                audio, _ = stream.read(CHUNK)
 
-            resultado = model.predict(audio)
+                audio = np.squeeze(audio)
+                if audio.size == 0:
+                    continue
 
-            if not resultado:
-                continue
+                resultado = model.predict(audio)
 
-            confianca = max(resultado.values())
+                if not resultado:
+                    continue
 
-            if confianca >= THRESHOLD:
+                confianca = max(resultado.values())
 
-                acertos += 1
+                if confianca >= THRESHOLD:
 
-                print(
-                    f"\r🎯 {confianca:.2f} "
-                    f"({acertos}/{CONSECUTIVE_HITS})",
-                    end="",
-                    flush=True
-                )
+                    acertos += 1
 
-                if acertos >= CONSECUTIVE_HITS:
+                    print(
+                        f"\r🎯 {confianca:.2f} "
+                        f"({acertos}/{CONSECUTIVE_HITS})",
+                        end="",
+                        flush=True
+                    )
 
-                    print()
-                    print("🚀 WAKE WORD DETECTADA!")
-                    print()
+                    if acertos >= CONSECUTIVE_HITS:
 
-                    return True
+                        print()
+                        print("🚀 WAKE WORD DETECTADA!")
+                        print()
 
-            else:
+                        return True
 
-                acertos = 0
+                else:
+
+                    acertos = 0
+    except Exception as erro:
+        raise RuntimeError("Falha ao ler o microfone durante a detecção da palavra de ativação.") from erro

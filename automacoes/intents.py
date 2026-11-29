@@ -53,7 +53,7 @@ def _plain(text: str) -> str:
 
 def _language(text: str) -> str:
     words = set(_plain(text).split())
-    pt = {"abre", "abrir", "quero", "tocar", "coloca", "musica", "por", "favor", "pesquisa", "pesquise", "e", "depois", "na", "no"}
+    pt = {"abre", "abro", "abrir", "quero", "tocar", "coloca", "musica", "por", "favor", "pesquisa", "pesquise", "e", "depois", "na", "no"}
     en = {"open", "launch", "play", "want", "put", "music", "please", "search", "on", "and", "then", "can", "you"}
     p, e = len(words & pt), len(words & en)
     if p and e:
@@ -222,46 +222,157 @@ def _parse_volume_request(text: str, plain: str | None = None) -> Intent | None:
     return None
 
 
-def _extract_file_scope(target: str) -> tuple[str, bool, str | None]:
-    """Separa o nome procurado do escopo de unidade informado pelo usuario."""
-    value = re.sub(r"\s+", " ", target.strip())
-    removable_pattern = (
-        r"\b(?:no|na|em|on|in)\s+(?:(?:meu|minha|my|the)\s+)?"
-        r"(?:pendrive|usb|unidade removivel|disco removivel|removable drive)s?\s*$"
+_FILE_EXTENSION_WORDS = frozenset({
+    "7z", "avi", "bat", "bmp", "c", "cpp", "csv", "doc", "docx", "exe",
+    "gif", "heic", "html", "ico", "jpeg", "jpg", "js", "json", "m4a",
+    "mkv", "mov", "mp3", "mp4", "msi", "odt", "pdf", "png", "ppt",
+    "pptx", "ps1", "py", "rar", "rtf", "sh", "svg", "txt", "wav",
+    "webp", "wma", "wmv", "xls", "xlsx", "xml", "zip",
+})
+
+
+def _extract_file_scope(target: str) -> tuple[str, bool, str | None, str | None]:
+    """Remove o escopo final sem confundir a unidade com parte do nome."""
+    value = re.sub(r"\s+", " ", target.strip()).rstrip(" ,;.!?")
+    removable_only = False
+    drive = None
+    scope = None
+
+    unit = re.search(
+        r"\s+(?:na|no|em|on|in)\s+(?:unidade|drive|disco)\s*([a-z])\s*:?\s*$",
+        value,
+        re.IGNORECASE,
     )
-    if re.search(removable_pattern, value, re.IGNORECASE):
-        value = re.sub(removable_pattern, "", value, flags=re.IGNORECASE).strip()
-        return value, True, None
+    if unit:
+        value = value[:unit.start()].strip()
+        drive = f"{unit.group(1).upper()}:"
+        scope = "drive"
+
     all_removable = re.search(
-        r"\s+(?:em|nas|nos|in|on)\s+(?:todas?\s+)?(?:as?\s+)?"
-        r"(?:unidades|discos|drives)\s+remov(?:i|í)veis?"
+        r"\s+(?:em|nas|nos|no|na|in|on)\s+(?:todas?\s+)?(?:as?\s+)?"
+        r"(?:unidades|discos|drives)\s+removiveis?"
         r"(?:\s+e\s+(?:informe|mostre|show)\s+(?:o\s+)?(?:caminho|path).*)?$",
         value,
         re.IGNORECASE,
     )
     if all_removable:
-        return value[:all_removable.start()].strip(), True, None
-    unit = re.search(
-        r"\s+(?:na|no|em|on|in)\s+(?:unidade|drive|disco)\s*([a-z])\s*:?[\s.]*$",
+        value = value[:all_removable.start()].strip()
+        removable_only = True
+        scope = scope or "removable"
+
+    removable = re.search(
+        r"\s+(?:no|na|em|on|in)\s+(?:(?:meu|minha|meus|minhas|my|the)\s+)?"
+        r"(?:pen\s*drive|pendrive|usb(?:\s+drive)?|"
+        r"unidade\s+removivel|disco\s+removivel|dispositivo\s+(?:movel|removivel)|"
+        r"removable\s+(?:drive|device)|mobile\s+device)s?\s*$",
         value,
         re.IGNORECASE,
     )
-    if unit:
-        return value[:unit.start()].strip(), False, f"{unit.group(1).upper()}:"
-    return value, False, None
+    if removable:
+        value = value[:removable.start()].strip()
+        removable_only = True
+        scope = scope or "removable"
+
+    computer = re.search(
+        r"\s+(?:no|na|em|on|in)\s+(?:(?:meu|minha|my|the)\s+)?"
+        r"(?:computador|computer|pc)(?:\s+local)?\s*$",
+        value,
+        re.IGNORECASE,
+    )
+    if computer:
+        value = value[:computer.start()].strip()
+        scope = "computer"
+
+    return value.strip(), removable_only, drive, scope
+
+
+def _parse_file_target(target: str, *, forced_type: str | None = None) -> dict[str, Any]:
+    """Separa nome, extensao e tipo de registro da consulta original."""
+    value = re.sub(r"\s+", " ", target.strip()).rstrip(" ,;.!?")
+    record_type = forced_type
+
+    kind = re.match(
+        r"^(?:(?:o|a|os|as|um|uma|the|my|meu|minha)\s+)*"
+        r"(arquivos?|files?|pastas?|folders?|diretorios?|directories)(?:\s+|$)",
+        value,
+        re.IGNORECASE,
+    )
+    if kind:
+        word = kind.group(1).casefold()
+        record_type = "folder" if word.startswith(("pasta", "folder", "diretor", "director")) else "file"
+        value = value[kind.end():].strip()
+        value = re.sub(r"^(?:de|do|da|dos|das)\s+", "", value, flags=re.IGNORECASE)
+
+    extension = None
+    extension_marker = re.search(
+        r"(?:^|\s+)(?:(?:com|with)\s+)?(?:extensao|extension)\s+\.?([a-z0-9][a-z0-9_-]{0,11})\s*$",
+        value,
+        re.IGNORECASE,
+    )
+    if extension_marker:
+        extension = f".{extension_marker.group(1).casefold()}"
+        value = value[:extension_marker.start()].strip()
+        value = re.sub(r"\s+com$", "", value, flags=re.IGNORECASE).strip()
+
+    if extension is None:
+        dotted = re.match(r"^(.+)\.([a-z0-9][a-z0-9_-]{0,11})$", value, re.IGNORECASE)
+        if dotted:
+            value, suffix = dotted.groups()
+            extension = f".{suffix.casefold()}"
+            record_type = record_type or "file"
+        elif record_type != "folder":
+            bare = re.match(r"^(.+?)\s+([a-z0-9]{1,12})$", value, re.IGNORECASE)
+            if bare and bare.group(2).casefold() in _FILE_EXTENSION_WORDS:
+                value, suffix = bare.groups()
+                extension = f".{suffix.casefold()}"
+                record_type = record_type or "file"
+
+    name = re.sub(r"\s+", " ", value).strip()
+    filename = f"{name}{extension}" if extension and name else name
+    return {
+        # query conserva o nome completo aceito por chamadas antigas.
+        "query": filename,
+        "name": name,
+        "filename": filename,
+        "extension": extension,
+        "record_type": record_type,
+        "result_type": record_type,
+    }
+
+
+def _file_scope_entities(removable_only: bool, drive: str | None, scope: str | None) -> dict[str, Any]:
+    return {"scope": scope, "drive": drive, "removable_only": removable_only}
+
+
+def _scope_suffix(removable_only: bool, drive: str | None, scope: str | None) -> str:
+    if drive:
+        return f" na unidade {drive}"
+    if removable_only or scope == "removable":
+        return " no pendrive"
+    if scope == "computer":
+        return " no meu computador"
+    return ""
 
 
 def _parse_file_request(text: str, plain: str) -> Intent | None:
-    """Reconhece operações locais de pesquisa sem consultar a IA."""
+    """Reconhece operacoes locais de arquivo sem consultar a IA."""
     language = _language(text)
     no_open = re.match(
-        r"^(?:pesquise|pesquisar|procure|procurar|encontre|encontrar|find|search)\s+(.+?)(?:\s*,?\s+mas\s+(?:nao|n??o)\s+abra|\s*,?\s+sem\s+abrir)$",
+        r"^(?:pesquise|pesquisar|procura|procure|procurar|encontre|encontrar|find|search)\s+(.+?)(?:\s*,?\s+mas\s+nao\s+abra|\s*,?\s+sem\s+abrir)$",
         plain,
     )
     if no_open:
-        query, removable_only, drive = _extract_file_scope(no_open.group(1))
-        return _result("search_file", "file", f"pesquisar {query}" + (" no pendrive" if removable_only else ""), text, entities={"query": query, "extension": None, "drive": drive, "removable_only": removable_only, "open_after_search": False}, confidence=.9)
-    if plain in {"cancela", "cancelar", "nao abre", "nao abra", "não abre", "não abra", "deixa quieto", "interrompe", "cancel", "do not open"}:
+        target, removable_only, drive, scope = _extract_file_scope(no_open.group(1))
+        entities = _parse_file_target(target)
+        entities.update(_file_scope_entities(removable_only, drive, scope))
+        entities["open_after_search"] = False
+        record_type = entities["record_type"]
+        label = "pasta " if record_type == "folder" else ("arquivo " if record_type == "file" else "")
+        name = "search_folder" if record_type == "folder" else "search_file"
+        command = f"pesquisar {label}{entities['query']}{_scope_suffix(removable_only, drive, scope)}"
+        return _result(name, "file", command, text, entities=entities, confidence=.9)
+
+    if plain in {"cancela", "cancelar", "nao abre", "nao abra", "deixa quieto", "interrompe", "cancel", "do not open"}:
         return Intent("cancel_file", "file", language=language, confidence=.96, is_action=True, reason="cancel_file_operation")
     if re.match(r"^(?:liste|listar|list|mostre|mostrar)\s+(?:as?\s+)?(?:unidades|drives|discos)(?:\s+conectadas?|available)?$", plain):
         return _result("list_drives", "file", "listar unidades", text, entities={}, confidence=.96)
@@ -271,7 +382,7 @@ def _parse_file_request(text: str, plain: str) -> Intent | None:
         return _result("list_files", "file", "listar arquivos", text, confidence=.86)
 
     if re.match(
-        r"^(?:abra|abrir|open)\s+(?:(?:o|a|the)\s+)?(?:(?:meu|minha|my)\s+)?(?:pendrive|usb|unidade removivel|disco removivel)s?$",
+        r"^(?:abra|abrir|open)\s+(?:(?:o|a|the)\s+)?(?:(?:meu|minha|my)\s+)?(?:pen\s*drive|pendrive|usb|unidade removivel|disco removivel|dispositivo movel|dispositivo removivel)s?$",
         plain,
     ):
         return _result(
@@ -279,74 +390,69 @@ def _parse_file_request(text: str, plain: str) -> Intent | None:
             "file",
             "abrir pendrive",
             text,
-            entities={"query": "", "removable_only": True, "open_drive": True},
+            entities={"query": "", "name": "", "filename": "", "record_type": "folder", "result_type": "folder", "scope": "removable", "drive": None, "removable_only": True, "open_drive": True},
             confidence=.94,
         )
 
-    location_match = re.match(r"^(?:mostre onde|mostre o caminho(?: completo)?|show where|show the full path|onde esta|onde est??|where is)\s*(.*)$", plain)
+    location_match = re.match(r"^(?:mostre onde|mostre o caminho(?: completo)?|show where|show the full path|onde esta|onde est|where is)\s*(.*)$", plain)
     if location_match:
         target = location_match.group(1).strip()
-        if not target or re.search(r"\b(?:encontrado|encontrada|resultado atual|ultimo resultado|ultimo resultado)\b", target):
+        if not target or re.search(r"\b(?:encontrado|encontrada|resultado atual|ultimo resultado)\b", target):
             return _result("locate_file", "file", "localizar resultado atual", text, entities={"reference": "ultimo"}, confidence=.92)
         if re.search(r"\b(?:esse|este|esta|isso|this|that)\s+(?:arquivo|file|resultado|result)\b", target):
             return _result("locate_file", "file", "localizar resultado atual", text, entities={"reference": "ultimo"}, confidence=.9)
         if re.search(r"\b(?:arquivo|file|pasta|folder|isso|esse|essa|resultado|result)\b", target):
             return _result("locate_file", "file", f"localizar {target}", text, entities={"reference": target}, confidence=.88)
-    if re.match(r"^(?:nao abra|não abra)\s+(?:ainda,?\s+)?(?:so|só)\s+(?:mostre|mostrar)\s+(?:o\s+)?caminho", plain):
+    if re.match(r"^(?:nao abra)\s+(?:ainda,?\s+)?(?:so)\s+(?:mostre|mostrar)\s+(?:o\s+)?caminho", plain):
         return _result("locate_file", "file", "localizar resultado atual", text, entities={"reference": "ultimo"}, confidence=.9)
 
-    open_match = re.match(r"^(?:abra|abrir|abri|open|open up)\s+(.+)$", plain)
+    open_match = re.match(r"^(?:abro|abra|abrir|abri|open|open up)\s+(.+)$", plain)
     if open_match:
-        target = open_match.group(1).strip()
-        target = re.sub(r"^(?:o|a|the)\s+", "", target).strip()
+        target = re.sub(r"^(?:o|a|the)\s+", "", open_match.group(1).strip()).strip()
         if target in {"file explorer", "the file explorer", "windows explorer", "the windows explorer", "explorador de arquivos", "o explorador de arquivos"}:
             return None
         file_like = bool(
             re.search(r"\.[a-z0-9]{1,8}$", target)
             or re.search(r"\b(?:arquivo|file|pasta|folder|diretorio|directory|resultado|result)\b", target)
-            or target in {"primeiro", "primeira", "primeiro resultado", "first", "first result", "segundo", "segundo resultado", "second", "second result", "terceiro", "third", "ultimo", "último", "last"}
-            or "pendrive" in target
+            or target in {"primeiro", "primeira", "primeiro resultado", "first", "first result", "segundo", "segundo resultado", "second", "second result", "terceiro", "third", "ultimo", "last"}
+            or re.search(r"\b(?:pendrive|pen\s*drive|usb|dispositivo movel|dispositivo removivel)\b", target)
             or re.search(r"\b[a-z]\s*:", target)
+            or (target.split() and target.split()[-1] in _FILE_EXTENSION_WORDS and len(target.split()) > 1)
         )
         if not file_like:
             return None
-        if target in {"primeiro resultado", "primeira", "first result", "segundo", "segundo resultado", "second result", "terceiro", "third", "ultimo", "ultimo resultado", "??ltimo", "last", "arquivo encontrado", "resultado encontrado", "found file", "found result"} or re.search(r"\b[a-z]\s*:", target):
-            return _result("open_file", "file", f"abrir {target}", text, entities={"reference": ("ultimo" if target in {"arquivo encontrado", "resultado encontrado", "found file", "found result", "ultimo resultado", "??ltimo"} else target)}, confidence=.9)
-        target, removable_only, drive_scope = _extract_file_scope(target)
-        folder = bool(re.search(r"\b(?:pasta|folder|diretorio|directory)\b", target))
-        target = re.sub(r"^(?:o|a|the|my|meu|minha|arquivo|file|pasta|folder)\s+", "", target).strip()
-        scope_text = " no pendrive" if removable_only else (f" na unidade {drive_scope}" if drive_scope else "")
-        return _result("open_folder" if folder else "open_file", "file", f"abrir {target}{scope_text}", text, entities={"query": target, "drive": drive_scope, "removable_only": removable_only}, confidence=.87)
+        reference_targets = {"primeiro resultado", "primeira", "first result", "segundo", "segundo resultado", "second result", "terceiro", "third", "ultimo", "ultimo resultado", "last", "arquivo encontrado", "resultado encontrado", "found file", "found result"}
+        if target in reference_targets or re.search(r"\b[a-z]\s*:", target):
+            reference = "ultimo" if target in {"arquivo encontrado", "resultado encontrado", "found file", "found result", "ultimo resultado"} else target
+            return _result("open_file", "file", f"abrir {target}", text, entities={"reference": reference}, confidence=.9)
+        target, removable_only, drive_scope, scope = _extract_file_scope(target)
+        entities = _parse_file_target(target)
+        record_type = entities["record_type"] or "file"
+        entities["record_type"] = entities["result_type"] = record_type
+        entities.update(_file_scope_entities(removable_only, drive_scope, scope))
+        label = "pasta " if record_type == "folder" else "arquivo "
+        canonical = f"abrir {label}{entities['query']}{_scope_suffix(removable_only, drive_scope, scope)}"
+        return _result("open_folder" if record_type == "folder" else "open_file", "file", canonical, text, entities=entities, confidence=.87)
 
     if re.match(r"^(?:pesquise|pesquisar|procure|procurar|encontre|encontrar|find|search)\s+(?:em|nas|nos)\s+(?:todas?\s+)?(?:as?\s+)?unidades removiveis$", plain):
-        return _result("search_file", "file", "pesquisar arquivos no pendrive", text, entities={"query": "", "extension": None, "drive": None, "removable_only": True}, confidence=.9)
+        return _result("search_file", "file", "pesquisar arquivos no pendrive", text, entities={"query": "", "name": "", "filename": "", "extension": None, "record_type": "file", "result_type": "file", "scope": "removable", "drive": None, "removable_only": True}, confidence=.9)
 
-    search_match = re.match(r"^(?:pesquise|pesquisar|procure|procurar|encontre|encontrar|find|search|locate)\s+(.+)$", plain)
+    search_match = re.match(r"^(?:pesquise|pesquisar|procura|procure|procurar|encontre|encontrar|find|search|locate)\s+(.+)$", plain)
     if search_match:
-        target = search_match.group(1).strip()
-        if not (
-            re.search(r"\.[a-z0-9]{1,8}\b", target)
-            or re.search(r"\b(?:arquivo|arquivos|file|files|pasta|folder|diretorio|directory|pendrive|drive|unidade|disco|extensao|extension)\b", target)
-        ):
+        raw_target = search_match.group(1).strip()
+        has_scope = bool(re.search(r"\b(?:computador|computer|pc|pendrive|pen\s*drive|usb|dispositivo movel|dispositivo removivel|unidades removiveis|drive|unidade)\b", raw_target))
+        has_file_marker = bool(re.search(r"\.[a-z0-9]{1,8}\b|\b(?:arquivo|arquivos|file|files|pasta|folder|diretorio|directory|extensao|extension)\b", raw_target))
+        bare_extension = bool(raw_target.split() and raw_target.split()[-1] in _FILE_EXTENSION_WORDS and len(raw_target.split()) > 1)
+        if not (has_scope or has_file_marker or bare_extension):
             return None
-        target, removable_only, drive_scope = _extract_file_scope(target)
-        folder = bool(re.search(r"\b(?:pasta|folder|diretorio|directory)\b", target))
-        locate = plain.startswith(("mostre onde", "show where", "locate"))
-        extension = None
-        ext_match = re.search(r"(?:extensao|extensão|extension)\s+([.\w-]+)", target)
-        if ext_match:
-            extension = ext_match.group(1)
-            target = target[:ext_match.start()].strip() or None
-        scope = drive_scope
-        unit_match = re.search(r"\b(?:na|no|em|on|in)\s+(?:unidade|drive|disco)\s*([a-z])\s*:?", target)
-        if unit_match:
-            scope = f"{unit_match.group(1).upper()}:"
-            target = target[:unit_match.start()].strip()
-        target = re.sub(r"^(?:(?:o|a|the)\s+)?(?:arquivo|file|pasta|folder|arquivos|files)\s+", "", target).strip()
-        entities = {"query": target or "", "extension": extension, "drive": scope, "removable_only": removable_only}
-        name = "locate_file" if locate else ("search_folder" if folder else "search_file")
-        scope_text = " no pendrive" if removable_only else (f" na unidade {scope}" if scope else "")
-        return _result(name, "file", f"pesquisar {target or 'arquivos'}{scope_text}", text, entities=entities, confidence=.86)
+        target, removable_only, drive_scope, scope = _extract_file_scope(raw_target)
+        entities = _parse_file_target(target)
+        entities.update(_file_scope_entities(removable_only, drive_scope, scope))
+        record_type = entities["record_type"]
+        name = "search_folder" if record_type == "folder" else "search_file"
+        label = "pasta " if record_type == "folder" else ("arquivo " if record_type == "file" else "")
+        canonical = f"pesquisar {label}{entities['query'] or 'arquivos'}{_scope_suffix(removable_only, drive_scope, scope)}"
+        return _result(name, "file", canonical, text, entities=entities, confidence=.86)
     return None
 
 
@@ -381,7 +487,7 @@ def _parse_app_request(command: str, text: str) -> Intent | None:
         ("maximize_app", r"^(?:maximize|maximise|maximiza|maximizar|maximize o|maximiza o|maximize a|maximiza a)\s+(.+)$"),
         ("focus_app", r"^(?:bring to front|bring forward|switch to|focus|alternar para|alterna para|alternar|traz para frente|trazer|coloca em primeiro plano)\s+(.+)$"),
         ("close_window", r"^(?:close|shut|quit|fecha|feche|fechar|encerra a janela de)\s+(.+)$"),
-        ("open_app", r"^(?:open(?: up)?|launch|start|run|fire up|bring up|pull up|get|abre|abrir|abra|inicia|iniciar|execute|executa|rode|rodar|liga|ligar|comece|comeca|comecar|opening|launching|starting|abrindo|iniciando)\s+(.+)$"),
+        ("open_app", r"^(?:open(?: up)?|launch|start|run|fire up|bring up|pull up|get|abro|abre|abrir|abra|inicia|iniciar|execute|executa|rode|rodar|liga|ligar|comece|comeca|comecar|opening|launching|starting|abrindo|iniciando)\s+(.+)$"),
     )
     for operation, pattern in modes:
         match = re.match(pattern, command)
@@ -463,7 +569,7 @@ def _parse_single(text: str) -> Intent:
         return Intent("question", "conversation", language=_language(raw), confidence=.93, reason="question_form")
 
     negated = re.search(r"\b(nao|nunca|sem|don't|do not|never|not)\b", plain)
-    if negated and re.search(r"\b(abra|abrir|abre|toque|tocar|coloca|play|open|launch|search|pesquise|pesquisar|pause|stop|pausar|pausa|skip|pula|resume|continue|mute|unmute|silence|mutar|desmutar)\b", plain):
+    if negated and re.search(r"\b(abro|abra|abrir|abre|toque|tocar|coloca|play|open|launch|search|pesquise|pesquisar|pause|stop|pausar|pausa|skip|pula|resume|continue|mute|unmute|silence|mutar|desmutar)\b", plain):
         # O contraste limita a negação à reprodução: abrir o aplicativo continua
         # sendo uma ação explícita e independente.
         contrast = re.search(r"\b(mas|but)\b", plain)
@@ -502,7 +608,7 @@ def _parse_single(text: str) -> Intent:
         return music_control
 
     # Media: query is retained from the user's original text when possible.
-    match = re.match(r"^(?:open|launch|start|abre|abrir|abra)\s+(?:the\s+|o\s+|a\s+)?spotify(?:\s+app)?(?:\s+(?:(?:and|e)\s+)?(?:play|listen to|toque|toca|coloca)\s+(.+))?$", command)
+    match = re.match(r"^(?:open|launch|start|abro|abre|abrir|abra)\s+(?:the\s+|o\s+|a\s+)?spotify(?:\s+app)?(?:\s+(?:(?:and|e)\s+)?(?:play|listen to|toque|toca|coloca)\s+(.+))?$", command)
     if match:
         query = (match.group(1) or "").strip()
         if query:
@@ -540,7 +646,7 @@ def _parse_single(text: str) -> Intent:
     apps = APP_ALIASES
     open_match = re.match(
         r"^(?:open(?: up)?|launch|start|run|fire up|bring up|pull up|get|"
-        r"abre|abrir|abra|inicia|iniciar|execute|executa|rode|rodar|liga|ligar|comece|comeca|comecar)\s+"
+        r"abro|abre|abrir|abra|inicia|iniciar|execute|executa|rode|rodar|liga|ligar|comece|comeca|comecar)\s+"
         r"(?:the\s+|o\s+|a\s+)?(.+?)(?:\s+(?:running|open|opened|aberto|aberta|abertos|abertas))?$",
         command,
     )
@@ -577,24 +683,27 @@ def interpret(text: str) -> Intent:
         return Intent("unknown", "other", reason="invalid_input")
     plain_text = re.sub(r"\s+", " ", _plain(text).strip())
     open_drive_search = re.match(
-        r"^(?:abra|abrir|open)\s+(?:(?:o|a|the)\s+)?(?:(?:meu|minha|my)\s+)?(?:pendrive|usb|unidade removivel|disco removivel)s?\s+"
+        r"^(?:abra|abro|abrir|open)\s+(?:(?:o|a|the)\s+)?(?:(?:meu|minha|my)\s+)?(?:pen\s*drive|pendrive|usb|unidade removivel|disco removivel|dispositivo movel|dispositivo removivel)s?\s+"
         r"(?:e|and|then)\s+(?:pesquise|procure|encontre|search|find)\s+(?:por|for)?\s*(.+?)\s*[.!?]*$",
         plain_text,
         re.IGNORECASE,
     )
     if open_drive_search:
-        query = open_drive_search.group(1).strip()
+        target, removable_only, drive, scope = _extract_file_scope(open_drive_search.group(1).strip())
+        file_entities = _parse_file_target(target)
+        file_entities.update(_file_scope_entities(True, drive, "removable"))
         open_drive = _result(
             "open_folder", "file", "abrir pendrive", text,
-            entities={"query": "", "removable_only": True, "open_drive": True}, confidence=.94,
+            entities={"query": "", "name": "", "filename": "", "record_type": "folder", "result_type": "folder", "scope": "removable", "drive": None, "removable_only": True, "open_drive": True}, confidence=.94,
         )
         search = _result(
-            "search_file", "file", f"pesquisar {query} no pendrive", text,
-            entities={"query": query, "extension": None, "drive": None, "removable_only": True}, confidence=.9,
+            "search_folder" if file_entities["record_type"] == "folder" else "search_file", "file",
+            f"pesquisar {file_entities['query']} no pendrive", text,
+            entities=file_entities, confidence=.9,
         )
         return Intent("sequence", "sequence", language=_language(text), confidence=.9, is_action=True, actions=(open_drive, search))
     removable_sequence = re.match(
-        r"^(?:procure|pesquise|pesquisar|encontre|find|search)\s+"
+        r"^(?:procura|procure|pesquise|pesquisar|encontre|find|search)\s+"
         r"(?:no|na|em|on|in)\s+(?:(?:meu|minha|my|the)\s+)?"
         r"(?:pendrive|usb|unidade removivel|disco removivel|removable drive)s?\s+"
         r"(?:e|and|then)\s+(?:abra|abrir|open)\s+(?:o|a|the)?\s*(.+?)\s*[.!?]*$",
@@ -602,26 +711,32 @@ def interpret(text: str) -> Intent:
         re.IGNORECASE,
     )
     if removable_sequence:
-        query = removable_sequence.group(1).strip()
+        target = removable_sequence.group(1).strip()
+        target, removable_only, drive, scope = _extract_file_scope(target)
+        file_entities = _parse_file_target(target)
+        file_entities.update(_file_scope_entities(True, drive, "removable"))
+        file_query = file_entities["query"]
+        file_name = file_entities["name"] or file_query
+        record_type = file_entities["record_type"] or "file"
         search = _result(
-            "search_file",
+            "search_folder" if record_type == "folder" else "search_file",
             "file",
-            f"pesquisar {query} no pendrive",
+            f"pesquisar {file_query} no pendrive",
             text,
-            entities={"query": query, "extension": None, "drive": None, "removable_only": True},
+            entities=file_entities,
             confidence=.94,
         )
         open_intent = _result(
-            "open_file",
+            "open_folder" if record_type == "folder" else "open_file",
             "file",
-            f"abrir {query}",
+            f"abrir {file_query}",
             text,
-            entities={"query": query, "use_previous_search": True, "removable_only": True},
+            entities={**file_entities, "name": file_name, "use_previous_search": True},
             confidence=.9,
         )
         return Intent("sequence", "sequence", language=_language(text), confidence=.9, is_action=True, actions=(search, open_intent))
     if re.match(
-        r"^(?:pesquise|pesquisar|procure|procurar|encontre|encontrar|find|search)\s+(.+?)(?:\s*,?\s+mas\s+(?:nao|n??o)\s+abra|\s*,?\s+sem\s+abrir)$",
+        r"^(?:pesquise|pesquisar|procura|procure|procurar|encontre|encontrar|find|search)\s+(.+?)(?:\s*,?\s+mas\s+(?:nao|n??o)\s+abra|\s*,?\s+sem\s+abrir)$",
         plain_text,
     ):
         return _parse_single(text)
@@ -633,6 +748,48 @@ def interpret(text: str) -> Intent:
     chunks = re.split(r"\s*(?:,|;|\b(?:e depois|and then|then)\b)\s*|\s+(?:e|and)\s+(?=(?:abre|abrir|abra|open|launch|start|toque|toca|play|pesquise|pesquisa|procure|mostre|mostra|onde|search)\b)", text.strip(), flags=re.IGNORECASE)
     if len(chunks) > 1:
         parsed = [_parse_single(part) for part in chunks]
+        for index, action in enumerate(parsed):
+            if action.category != "file" or action.intent not in {"open_file", "open_folder"} or not index:
+                continue
+            previous_search = next(
+                (
+                    candidate
+                    for candidate in reversed(parsed[:index])
+                    if candidate.category == "file" and candidate.intent in {"search_file", "search_folder"}
+                ),
+                None,
+            )
+            if previous_search is None:
+                continue
+            previous_entities = previous_search.entities
+            current_entities = dict(action.entities)
+            previous_name = previous_entities.get("filename") or previous_entities.get("query") or ""
+            current_name = current_entities.get("filename") or current_entities.get("query") or ""
+            is_reference = bool(current_entities.get("reference"))
+            if not is_reference and _plain(str(previous_name)) != _plain(str(current_name)):
+                continue
+            if not current_entities.get("scope") and not current_entities.get("drive") and not current_entities.get("removable_only"):
+                for key in ("scope", "drive", "removable_only"):
+                    if key in previous_entities:
+                        current_entities[key] = previous_entities[key]
+            for key in ("extension", "record_type", "result_type", "name", "filename"):
+                if key not in current_entities or current_entities[key] is None:
+                    if key in previous_entities:
+                        current_entities[key] = previous_entities[key]
+            current_entities["use_previous_search"] = True
+            parsed[index] = Intent(
+                action.intent,
+                action.category,
+                action.application,
+                current_entities,
+                action.language,
+                action.confidence,
+                action.requires_clarification,
+                action.is_action,
+                action.canonical_command,
+                action.actions,
+                action.reason,
+            )
         # Um app mencionado anteriormente no mesmo pedido pode resolver o
         # destino da ação de mídia sem consultar contexto externo.
         for index, action in enumerate(parsed):

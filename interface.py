@@ -1,5 +1,5 @@
 ﻿import tkinter as tk
-from tkinter import ttk, simpledialog, messagebox
+from tkinter import ttk, simpledialog, messagebox, filedialog
 
 import threading
 import math
@@ -10,6 +10,7 @@ import logging
 import hashlib
 import hmac
 import uuid
+from pathlib import Path
 
 from automacoes import (
     executar_comando,
@@ -23,6 +24,7 @@ from automacoes.task_manager import StepStatus, TaskManager, TaskStatus
 from automacoes.conversation_store import ConversationStore
 from automacoes.memory_store import MemoryStore
 from automacoes.memory_intelligence import MemoryIntelligence
+from automacoes.indexador import FileIndexer, ScanProgress
 
 from ia.qwen import (
     perguntar,
@@ -93,6 +95,10 @@ class JarvisInterface:
         self.preference_store = PreferenceStore()
         self.memory_store = MemoryStore()
         self.memory_intelligence = MemoryIntelligence()
+        self.file_indexer = FileIndexer()
+        self._index_job = None
+        self._index_progress_lock = threading.Lock()
+        self._index_progress_latest = None
         self.pending_memory_action = None
         self.conversation_store = ConversationStore()
         self.persistence_executor = ThreadPoolExecutor(max_workers=1)
@@ -326,6 +332,48 @@ class JarvisInterface:
         self.botao_aula.configure(state="disabled")
         self.botao_print.configure(state="disabled")
 
+        self.botao_indexar = tk.Button(
+            ferramentas,
+            text="Indexar pastas",
+            command=self.selecionar_raizes_indexacao,
+            bg=main_bg,
+            fg="#77746d",
+            activebackground="#efeee9",
+            activeforeground=texto,
+            relief="flat",
+            font=("Segoe UI", 7),
+            padx=5,
+            pady=2,
+            cursor="hand2",
+            state="disabled" if self.perfil_atual == ("P" + chr(250) + "blico") else "normal",
+        )
+        self.botao_indexar.pack(side="left")
+        self.botao_cancelar_indexacao = tk.Button(
+            ferramentas,
+            text="Cancelar indexacao",
+            command=self.cancelar_indexacao,
+            bg=main_bg,
+            fg="#77746d",
+            activebackground="#efeee9",
+            activeforeground=texto,
+            relief="flat",
+            font=("Segoe UI", 7),
+            padx=5,
+            pady=2,
+            cursor="hand2",
+            state="disabled",
+        )
+        self.botao_cancelar_indexacao.pack(side="left")
+        self.indexacao_status = tk.Label(
+            ferramentas,
+            text="Indice local nao iniciado",
+            font=("Segoe UI", 7),
+            fg=suave,
+            bg=main_bg,
+            anchor="w",
+        )
+        self.indexacao_status.pack(side="left", padx=(6, 0))
+
         tk.Label(
             principal,
             text="O Jarvis pode cometer erros. Verifique informacoes importantes.",
@@ -417,6 +465,8 @@ class JarvisInterface:
         estado = "disabled" if publico else "normal"
         self.botao_aula.configure(state=estado)
         self.botao_print.configure(state=estado)
+        if hasattr(self, "botao_indexar"):
+            self.botao_indexar.configure(state=estado)
         self.botao_perfil.itemconfigure(self.texto_perfil_id, text=self._texto_perfil())
         self.atualizar_status(("Perfil p" + chr(250) + "blico") if publico else "Perfil privado")
 
@@ -453,6 +503,130 @@ class JarvisInterface:
         else:
             status = "Pronto"
         self.atualizar_status(status)
+
+    def selecionar_raizes_indexacao(self):
+        """Seleciona explicitamente uma ou mais pastas para indexacao local."""
+        if self.perfil_atual == ("P" + chr(250) + "blico"):
+            self.indexacao_status.configure(text="Indexacao disponivel somente no perfil privado")
+            return None
+        if self._index_job is not None and not self._index_job.done:
+            return self._index_job
+
+        roots = []
+        while True:
+            selected = filedialog.askdirectory(
+                parent=self.root,
+                title="Selecione uma pasta para o indice local",
+                mustexist=True,
+            )
+            if not selected:
+                break
+            roots.append(selected)
+            if not messagebox.askyesno(
+                "Selecionar raizes",
+                "Deseja adicionar outra pasta ao indice?",
+                parent=self.root,
+            ):
+                break
+        if not roots:
+            return None
+        return self.iniciar_indexacao(roots)
+
+    def iniciar_indexacao(self, roots):
+        """Inicia start_background sem executar leitura de diretorios na UI."""
+        if self.perfil_atual == ("P" + chr(250) + "blico"):
+            self.indexacao_status.configure(text="Indexacao disponivel somente no perfil privado")
+            return None
+        if self._index_job is not None and not self._index_job.done:
+            self.indexacao_status.configure(text="Uma indexacao ja esta em andamento")
+            return self._index_job
+
+        unique_roots = []
+        seen = set()
+        for root in roots:
+            value = os.path.abspath(os.path.expanduser(os.fspath(root)))
+            key = os.path.normcase(value)
+            if key not in seen:
+                seen.add(key)
+                unique_roots.append(value)
+        if not unique_roots:
+            self.indexacao_status.configure(text="Selecione pelo menos uma pasta")
+            return None
+
+        with self._index_progress_lock:
+            self._index_progress_latest = None
+        try:
+            job = self.file_indexer.start_background(
+                unique_roots,
+                progress_callback=self._receber_progresso_indexacao,
+                incremental=True,
+                include_protected_roots=False,
+            )
+        except Exception as error:
+            logging.exception("Nao foi possivel iniciar a indexacao local")
+            self.indexacao_status.configure(text=f"Falha ao iniciar: {type(error).__name__}")
+            return None
+
+        self._index_job = job
+        self.botao_indexar.configure(state="disabled")
+        self.botao_cancelar_indexacao.configure(state="normal")
+        self.indexacao_status.configure(text="Indexacao em segundo plano iniciada")
+        self.root.after(150, self._poll_indexacao)
+        return job
+
+    def _receber_progresso_indexacao(self, progress: ScanProgress):
+        """Callback da thread do indexador; nao acessa widgets Tkinter."""
+        with self._index_progress_lock:
+            self._index_progress_latest = progress
+
+    def _poll_indexacao(self):
+        """Atualiza a interface na thread Tk e finaliza o estado do job."""
+        job = self._index_job
+        if job is None:
+            return
+        with self._index_progress_lock:
+            progress = self._index_progress_latest
+        if progress is not None:
+            current = Path(progress.current_path).name if progress.current_path else ""
+            detail = f" — {current}" if current else ""
+            self.indexacao_status.configure(
+                text=(
+                    f"Indexando: {progress.processed} visitados, "
+                    f"{progress.discovered} registros, {progress.skipped} ignorados, "
+                    f"{progress.errors} erros{detail}"
+                )
+            )
+
+        if job.done:
+            if job.error is not None:
+                detail = str(job.error).strip() or type(job.error).__name__
+                self.indexacao_status.configure(text=f"Indexacao falhou: {detail[:120]}")
+            else:
+                database = job.result or {}
+                total = sum(len(database.get(bucket, [])) for bucket in ("applications", "files", "folders"))
+                errors = len(database.get("errors", []))
+                if progress is not None and progress.cancelled:
+                    message = f"Indexacao cancelada; indice preservado ({total} registros)"
+                else:
+                    message = f"Indexacao concluida ({total} registros)"
+                if errors:
+                    message += f", {errors} erros ou pastas indisponiveis"
+                self.indexacao_status.configure(text=message)
+            self._index_job = None
+            self.botao_cancelar_indexacao.configure(state="disabled")
+            private = self.perfil_atual != ("P" + chr(250) + "blico")
+            self.botao_indexar.configure(state="normal" if private else "disabled")
+            return
+        self.root.after(150, self._poll_indexacao)
+
+    def cancelar_indexacao(self):
+        job = self._index_job
+        if job is None or job.done:
+            return False
+        job.cancel()
+        self.botao_cancelar_indexacao.configure(state="disabled")
+        self.indexacao_status.configure(text="Cancelamento solicitado; registros anteriores serao preservados")
+        return True
 
     def nova_conversa(self):
         with self.contexto_intencoes_lock:
@@ -770,7 +944,7 @@ class JarvisInterface:
             # a operação que estava aguardando consentimento.
             executar_comando("não")
 
-    def _executar_etapas_da_tarefa(self, task_id, perfil, indices=None):
+    def _executar_etapas_da_tarefa(self, task_id, perfil, indices=None, intents=None):
         tarefa = self.task_manager.get(task_id)
         if tarefa is None:
             return "Não encontrei essa tarefa."
@@ -789,7 +963,12 @@ class JarvisInterface:
                 etapa = tarefa.steps[index]
                 if etapa.status == StepStatus.COMPLETED:
                     continue
-                intent = self._intent_from_task_step(etapa)
+                intent = None
+                if isinstance(intents, dict):
+                    intent = intents.get(index)
+                elif isinstance(intents, (list, tuple)) and index < len(intents):
+                    intent = intents[index]
+                intent = intent or self._intent_from_task_step(etapa)
                 if etapa.status == StepStatus.WAITING_INFO or not etapa.command:
                     pergunta = tarefa.clarification or self._pergunta_da_etapa(intent)
                     self.task_manager.wait_for_info(task_id, pergunta, index)
@@ -802,11 +981,18 @@ class JarvisInterface:
                     break
                 try:
                     texto_execucao = etapa.resume_text or etapa.command
-                    resultado = (
-                        executar_comando_publico(texto_execucao)
-                        if perfil == "Público"
-                        else executar_comando(texto_execucao)
-                    )
+                    if intent.category == "file":
+                        resultado = (
+                            executar_comando_publico(texto_execucao, intent=intent)
+                            if perfil == "Público"
+                            else executar_comando(texto_execucao, intent=intent)
+                        )
+                    else:
+                        resultado = (
+                            executar_comando_publico(texto_execucao)
+                            if perfil == "Público"
+                            else executar_comando(texto_execucao)
+                        )
                     if self._eh_pedido_de_confirmacao(resultado):
                         self.task_manager.wait_for_confirmation(task_id, resultado, index)
                         respostas.append(str(resultado))
@@ -1059,7 +1245,9 @@ class JarvisInterface:
                         or "Esse pedido já está em andamento; não vou repetir as etapas."
                     )
                 else:
-                    resposta = self._executar_etapas_da_tarefa(task_id, perfil)
+                    resposta = self._executar_etapas_da_tarefa(
+                        task_id, perfil, intents=list(interpretacao.actions)
+                    )
                 self.root.after(0, lambda r=resposta: self.adicionar_mensagem("JARVIS", r))
                 with self.tts_lock:
                     falar(resposta)
@@ -1123,12 +1311,20 @@ class JarvisInterface:
                 ):
                     tarefa, index = self.task_manager.fulfill_pending(active_id, texto, interpretacao.to_dict())
                     task_id = tarefa.task_id
-                    resposta = self._executar_etapas_da_tarefa(task_id, perfil, [index])
+                    resposta = self._executar_etapas_da_tarefa(
+                        task_id, perfil, [index], intents={index: interpretacao}
+                    )
                 else:
                     tarefa, criada = self._registrar_tarefa(texto, interpretacao)
                     task_id = tarefa.task_id
                     resposta = (
-                        self._executar_etapas_da_tarefa(task_id, perfil)
+                        self._executar_etapas_da_tarefa(
+                            task_id,
+                            perfil,
+                            intents=list(interpretacao.actions)
+                            if interpretacao.intent == "sequence"
+                            else [interpretacao],
+                        )
                         if criada
                         else tarefa.clarification or "Esse pedido já está em andamento; não vou repetir as etapas."
                     )
@@ -1167,7 +1363,11 @@ class JarvisInterface:
                 return
 
             if perfil == "Público":
-                resultado = executar_comando_publico(texto_execucao)
+                resultado = (
+                    executar_comando_publico(texto_execucao, intent=interpretacao)
+                    if interpretacao.category == "file"
+                    else executar_comando_publico(texto_execucao)
+                )
                 resposta = resultado if resultado else self._perguntar_com_contexto(texto)
 
                 self.root.after(
@@ -1220,7 +1420,11 @@ class JarvisInterface:
 
             self.atualizar_estado("⚙️ EXECUTANDO")
 
-            resultado = executar_comando(texto_execucao)
+            resultado = (
+                executar_comando(texto_execucao, intent=interpretacao)
+                if interpretacao.category == "file"
+                else executar_comando(texto_execucao)
+            )
 
             if resultado:
                 if interpretacao.is_action:

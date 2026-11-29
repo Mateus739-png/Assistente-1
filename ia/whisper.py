@@ -1,5 +1,11 @@
 import subprocess
 import re
+import logging
+
+import soundfile as sf
+
+
+logger = logging.getLogger(__name__)
 
 WHISPER = r"C:\Users\User\Downloads\whisper-cli.exe"
 WHISPER_MODEL = r"C:\Users\User\Downloads\ggml-medium.bin"
@@ -11,7 +17,7 @@ def transcrever(audio):
         "-m", WHISPER_MODEL,
         "-f", audio,
 
-        "-l", "auto",
+        "-l", "pt",
         "-nt",
         "-np",
 
@@ -24,15 +30,50 @@ def transcrever(audio):
         "--print-progress", "false"
     ]
 
-    resultado = subprocess.run(
-        comando,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="ignore"
+    try:
+        try:
+            duracao = float(sf.info(audio).duration)
+        except (OSError, RuntimeError, TypeError, ValueError):
+            duracao = None
+        resultado = subprocess.run(
+            comando,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        logger.exception("Falha ao iniciar o Whisper para %s", audio)
+        return ""
+
+    stderr = (getattr(resultado, "stderr", "") or "").strip()
+    logger.info(
+        "Whisper finalizado: arquivo=%s duracao=%s returncode=%s",
+        audio,
+        f"{duracao:.3f}s" if duracao is not None else "desconhecida",
+        resultado.returncode,
     )
 
+    # Um processo que falhou ou não produziu saída não deve ser encaminhado
+    # ao interpretador como se fosse uma transcrição válida.
+    if resultado.returncode != 0 or not resultado.stdout:
+        logger.error(
+            "Whisper sem transcricao valida: arquivo=%s returncode=%s stderr=%s",
+            audio,
+            resultado.returncode,
+            stderr or "(vazio)",
+        )
+        return ""
+
     texto = resultado.stdout.strip()
+    if not texto:
+        logger.error(
+            "Whisper retornou stdout vazio: arquivo=%s stderr=%s",
+            audio,
+            stderr or "(vazio)",
+        )
+        return ""
 
     texto = re.sub(
         r"\[\d\d:\d\d:\d\d\.\d\d\d --> \d\d:\d\d:\d\d\.\d\d\d\]",

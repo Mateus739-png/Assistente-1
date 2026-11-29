@@ -1,0 +1,97 @@
+ .gitignore                                         |  32 [32m+[m
+ __pycache__/aulas_teams.cpython-314.pyc            | Bin [31m2019[m -> [32m0[m bytes
+ __pycache__/cadastrar_voz.cpython-314.pyc          | Bin [31m1367[m -> [32m0[m bytes
+ __pycache__/config.cpython-314.pyc                 | Bin [31m294[m -> [32m0[m bytes
+ __pycache__/interface.cpython-314.pyc              | Bin [31m41400[m -> [32m0[m bytes
+ __pycache__/main.cpython-314.pyc                   | Bin [31m3049[m -> [32m0[m bytes
+ __pycache__/teste_cable.cpython-314.pyc            | Bin [31m1125[m -> [32m0[m bytes
+ __pycache__/teste_reconhecimento.cpython-314.pyc   | Bin [31m797[m -> [32m0[m bytes
+ __pycache__/teste_reconhecimento_5.cpython-314.pyc | Bin [31m3453[m -> [32m0[m bytes
+ __pycache__/vts.cpython-314.pyc                    | Bin [31m1033[m -> [32m0[m bytes
+ __pycache__/vts_animacao.cpython-314.pyc           | Bin [31m1730[m -> [32m0[m bytes
+ __pycache__/vts_hotkeys.cpython-314.pyc            | Bin [31m1632[m -> [32m0[m bytes
+ audio/__pycache__/__init__.cpython-314.pyc         | Bin [31m151[m -> [32m0[m bytes
+ audio/__pycache__/gravacao.cpython-314.pyc         | Bin [31m9116[m -> [32m0[m bytes
+ .../__pycache__/reconhecimento_voz.cpython-314.pyc | Bin [31m5313[m -> [32m0[m bytes
+ audio/__pycache__/wakeword.cpython-314.pyc         | Bin [31m2210[m -> [32m0[m bytes
+ automacoes/__init__.py                             |  46 [32m++[m
+ automacoes/__pycache__/__init__.cpython-314.pyc    | Bin [31m42111[m -> [32m0[m bytes
+ automacoes/__pycache__/agenda.cpython-314.pyc      | Bin [31m5950[m -> [32m0[m bytes
+ automacoes/__pycache__/alarme.cpython-314.pyc      | Bin [31m4919[m -> [32m0[m bytes
+ automacoes/__pycache__/alarmes.cpython-314.pyc     | Bin [31m3219[m -> [32m0[m bytes
+ automacoes/__pycache__/apps.cpython-314.pyc        | Bin [31m10502[m -> [32m0[m bytes
+ automacoes/__pycache__/bluetooth.cpython-314.pyc   | Bin [31m4793[m -> [32m0[m bytes
+ automacoes/__pycache__/caminhos.cpython-314.pyc    | Bin [31m6213[m -> [32m0[m bytes
+ automacoes/__pycache__/contatos.cpython-314.pyc    | Bin [31m2867[m -> [32m0[m bytes
+ automacoes/__pycache__/gmail.cpython-314.pyc       | Bin [31m3477[m -> [32m0[m bytes
+ .../__pycache__/perfil_publico.cpython-314.pyc     | Bin [31m3112[m -> [32m0[m bytes
+ automacoes/__pycache__/pesquisa.cpython-314.pyc    | Bin [31m2222[m -> [32m0[m bytes
+ automacoes/__pycache__/sistema.cpython-314.pyc     | Bin [31m678[m -> [32m0[m bytes
+ automacoes/__pycache__/site.cpython-314.pyc        | Bin [31m4413[m -> [32m0[m bytes
+ .../__pycache__/spotify_player.cpython-314.pyc     | Bin [31m12729[m -> [32m0[m bytes
+ automacoes/__pycache__/tela.cpython-314.pyc        | Bin [31m3731[m -> [32m0[m bytes
+ automacoes/__pycache__/tradutor.cpython-314.pyc    | Bin [31m1452[m -> [32m0[m bytes
+ automacoes/__pycache__/volume.cpython-314.pyc      | Bin [31m3841[m -> [32m0[m bytes
+ automacoes/__pycache__/web.cpython-314.pyc         | Bin [31m15285[m -> [32m0[m bytes
+ automacoes/__pycache__/whatsapp.cpython-314.pyc    | Bin [31m1704[m -> [32m0[m bytes
+ automacoes/app_lookup.py                           | 139 [32m++++[m
+ automacoes/app_manager.py                          | 473 [32m++++++++++++[m
+ automacoes/apps.py                                 | 105 [32m+[m[31m--[m
+ automacoes/caminhos.py                             |  56 [32m+[m[31m-[m
+ automacoes/conversation_store.py                   | 280 [32m+++++++[m
+ automacoes/file_context.py                         |  83 [32m+++[m
+ automacoes/file_search.py                          | 212 [32m++++++[m
+ automacoes/indexador.py                            | 344 [32m+++++++++[m
+ automacoes/indice_store.py                         | 263 [32m+++++++[m
+ automacoes/ingles.py                               | 218 [32m++++++[m
+ automacoes/intents.py                              | 828 [32m+++++++++++++++++++++[m
+ automacoes/local_executor.py                       | 212 [32m++++++[m
+ automacoes/memory_intelligence.py                  |  66 [32m++[m
+ automacoes/memory_store.py                         | 126 [32m++++[m
+ automacoes/perfil_publico.py                       |  12 [32m+[m[31m-[m
+ automacoes/task_manager.py                         | 376 [32m++++++++++[m
+ automacoes/unidades.py                             | 160 [32m++++[m
+ automacoes/volume.py                               | 108 [32m++[m[31m-[m
+ automacoes/web.py                                  |  35 [32m+[m[31m-[m
+ ia/__pycache__/__init__.cpython-314.pyc            | Bin [31m148[m -> [32m0[m bytes
+ ia/__pycache__/memoria.cpython-314.pyc             | Bin [31m4638[m -> [32m0[m bytes
+ ia/__pycache__/qwen.cpython-314.pyc                | Bin [31m7782[m -> [32m0[m bytes
+ ia/__pycache__/tts.cpython-314.pyc                 | Bin [31m1594[m -> [32m0[m bytes
+ ia/__pycache__/whisper.cpython-314.pyc             | Bin [31m1250[m -> [32m0[m bytes
+ ia/preferencias.py                                 | 112 [32m+++[m
+ ia/whisper.py                                      |   4 [32m+[m[31m-[m
+ interface.py                                       | 717 [32m+++++++++++++++++[m[31m-[m
+ logs/jarvis.log                                    | 232 [31m------[m
+ memoria/memoria.json                               |   5 [31m-[m
+ .../test_aula_voz.cpython-314-pytest-9.2.0.pyc     | Bin [31m4593[m -> [32m0[m bytes
+ tests/test_app_lookup.py                           |  69 [32m++[m
+ tests/test_app_manager.py                          | 161 [32m++++[m
+ tests/test_automacoes_volume.py                    |  99 [32m+++[m
+ tests/test_caminhos_index.py                       |  19 [32m+[m
+ tests/test_conversation_store.py                   |  55 [32m++[m
+ tests/test_file_context.py                         |  40 [32m+[m
+ tests/test_file_execution.py                       | 179 [32m+++++[m
+ tests/test_file_intents.py                         |  87 [32m+++[m
+ tests/test_file_routing_regression.py              |  25 [32m+[m
+ tests/test_file_search.py                          | 107 [32m+++[m
+ tests/test_indexador.py                            | 120 [32m+++[m
+ tests/test_indexed_app_manager.py                  |  32 [32m+[m
+ tests/test_indice_store.py                         |  82 [32m++[m
+ tests/test_intents.py                              | 717 [32m++++++++++++++++++[m
+ tests/test_interface_conversations.py              |  82 [32m++[m
+ tests/test_local_automation_independence.py        |  53 [32m++[m
+ tests/test_memory_intelligence.py                  |  26 [32m+[m
+ tests/test_memory_store.py                         |  29 [32m+[m
+ tests/test_preferences.py                          |  47 [32m++[m
+ tests/test_task_manager.py                         | 153 [32m++++[m
+ tests/test_unidades.py                             |  94 [32m+++[m
+ vision/__pycache__/__init__.cpython-314.pyc        | Bin [31m446[m -> [32m0[m bytes
+ vision/__pycache__/analyzer.cpython-314.pyc        | Bin [31m1891[m -> [32m0[m bytes
+ vision/__pycache__/capture.cpython-314.pyc         | Bin [31m3789[m -> [32m0[m bytes
+ vision/__pycache__/context.cpython-314.pyc         | Bin [31m3764[m -> [32m0[m bytes
+ vision/__pycache__/detector.cpython-314.pyc        | Bin [31m5280[m -> [32m0[m bytes
+ vision/__pycache__/engine.cpython-314.pyc          | Bin [31m4286[m -> [32m0[m bytes
+ vision/__pycache__/ocr.cpython-314.pyc             | Bin [31m1981[m -> [32m0[m bytes
+ vision/__pycache__/settings.cpython-314.pyc        | Bin [31m1739[m -> [32m0[m bytes
+ voz_jarvis.wav                                     | Bin [31m182828[m -> [32m101420[m bytes
+ 96 files changed, 7133 insertions(+), 387 deletions(-)

@@ -29,7 +29,9 @@ DEFAULT_IGNORED_NAMES = frozenset({
 DEFAULT_IGNORED_PATH_PARTS = frozenset({
     "appdata\\local\\temp", "windows\\temp", "programdata\\microsoft\\windows\\wer",
 })
-PROTECTED_ROOT_NAMES = frozenset({"windows", "program files", "program files (x86)"})
+PROTECTED_ROOT_NAMES = frozenset({
+    "windows", "program files", "program files (x86)", "programdata", "recovery",
+})
 APPLICATION_EXTENSIONS = frozenset({".exe", ".lnk", ".appref-ms"})
 IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".svg"})
 VIDEO_EXTENSIONS = frozenset({".mp4", ".mkv", ".avi", ".mov", ".wmv", ".webm"})
@@ -180,7 +182,10 @@ class FileIndexer:
                     selected_ids.add(record.record_id)
                     discovered += 1
 
-        if incremental:
+        # Uma varredura incompleta nao consegue provar que registros nao vistos
+        # foram removidos: cancelamento, raiz indisponivel ou erro de permissao
+        # devem preservar o estado anterior ate uma passada completa.
+        if incremental and not cancel_event.is_set() and not errors:
             for record_id, raw in list(records_by_id.items()):
                 path = Path(raw["path"])
                 if self._inside_any(path, selected_roots) and record_id not in selected_ids:
@@ -206,6 +211,8 @@ class FileIndexer:
         for root in roots:
             path = Path(root).expanduser().resolve()
             if str(path).casefold() not in {item.casefold() for item in normalised}:
+                if not include_protected_roots and FileIndexer._is_protected_root(path):
+                    raise ValueError(f"Raiz protegida exige autorizacao explicita: {path}")
                 normalised.append(str(path))
         if not normalised:
             raise ValueError("Selecione pelo menos uma raiz para a varredura")
@@ -215,6 +222,26 @@ class FileIndexer:
             ignored_path_parts=DEFAULT_IGNORED_PATH_PARTS if ignored_path_parts is None else frozenset(ignored_path_parts),
             include_protected_roots=include_protected_roots,
         )
+
+    @staticmethod
+    def _is_protected_root(path: Path) -> bool:
+        if path.name.casefold() in PROTECTED_ROOT_NAMES:
+            return True
+        protected_values = (
+            os.environ.get("WINDIR") or os.environ.get("SystemRoot"),
+            os.environ.get("ProgramFiles"),
+            os.environ.get("ProgramFiles(x86)"),
+            os.environ.get("ProgramW6432"),
+            os.environ.get("ProgramData"),
+        )
+        candidate = os.path.normcase(os.path.abspath(str(path))).rstrip(os.sep)
+        for value in protected_values:
+            if not value:
+                continue
+            protected = os.path.normcase(os.path.abspath(os.path.expandvars(value))).rstrip(os.sep)
+            if candidate == protected or candidate.startswith(protected + os.sep):
+                return True
+        return False
 
     @staticmethod
     def _previous_records(database):

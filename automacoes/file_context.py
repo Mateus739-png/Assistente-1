@@ -20,6 +20,11 @@ class FileSearchSession:
     created_at: str
     origin: str = "text"
     expires_at: float = 0.0
+    scope: str | None = None
+    extension: str | None = None
+    record_type: str | None = None
+    drive: str | None = None
+    removable_only: bool = False
 
 
 class FileSearchContext:
@@ -31,10 +36,32 @@ class FileSearchContext:
         self._lock = threading.RLock()
         self.session: FileSearchSession | None = None
 
-    def remember(self, query: str, results: Iterable[FileSearchResult], *, origin: str = "text") -> FileSearchSession:
+    def remember(
+        self,
+        query: str,
+        results: Iterable[FileSearchResult],
+        *,
+        origin: str = "text",
+        scope: str | None = None,
+        extension: str | None = None,
+        record_type: str | None = None,
+        drive: str | None = None,
+        removable_only: bool = False,
+    ) -> FileSearchSession:
         with self._lock:
             now = self._clock()
-            session = FileSearchSession(query=query, results=tuple(results), created_at=datetime.now(timezone.utc).isoformat(), origin=origin, expires_at=now + self.ttl_seconds)
+            session = FileSearchSession(
+                query=query,
+                results=tuple(results),
+                created_at=datetime.now(timezone.utc).isoformat(),
+                origin=origin,
+                expires_at=now + self.ttl_seconds,
+                scope=scope,
+                extension=extension,
+                record_type=record_type,
+                drive=drive,
+                removable_only=removable_only,
+            )
             self.session = session
             return session
 
@@ -49,7 +76,16 @@ class FileSearchContext:
         with self._lock:
             self.session = None
 
-    def results_for_query(self, query: str) -> tuple[FileSearchResult, ...] | None:
+    def results_for_query(
+        self,
+        query: str,
+        *,
+        scope: str | None = None,
+        extension: str | None = None,
+        record_type: str | None = None,
+        drive: str | None = None,
+        removable_only: bool | None = None,
+    ) -> tuple[FileSearchResult, ...] | None:
         """Retorna apenas os resultados da pesquisa ainda ativa e equivalente."""
         with self._lock:
             self.expire_if_stale()
@@ -57,6 +93,27 @@ class FileSearchContext:
                 return None
             if normalize_query(self.session.query) != normalize_query(query):
                 return None
+            filters = {
+                "scope": scope,
+                "extension": extension,
+                "record_type": record_type,
+                "drive": drive,
+                "removable_only": removable_only,
+            }
+            for name, expected in filters.items():
+                if expected is None:
+                    continue
+                actual = getattr(self.session, name)
+                if actual is None and name in {"extension", "record_type"}:
+                    attribute = "record_type" if name == "record_type" else "extension"
+                    if any(getattr(result, attribute, None) != expected for result in self.session.results):
+                        return None
+                    continue
+                if name in {"extension", "drive"}:
+                    actual = (actual or "").casefold()
+                    expected = (expected or "").casefold()
+                if actual != expected:
+                    return None
             return self.session.results
 
     def select(self, reference: str) -> FileSearchResult | None:

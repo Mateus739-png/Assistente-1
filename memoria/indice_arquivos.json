@@ -1,0 +1,89 @@
+{
+  "version": 1,
+  "last_scan": "2026-11-29T16:18:39.682957+00:00",
+  "roots": [
+    "C:\\Users\\User\\Downloads\\Nova pasta"
+  ],
+  "drives": [],
+  "applications": [],
+  "files": [
+    {
+      "name": "spicetify-visualizer-dist.zip",
+      "path": "C:\\Users\\User\\Downloads\\Nova pasta\\spicetify-visualizer-dist.zip",
+      "original_name": "spicetify-visualizer-dist.zip",
+      "extension": ".zip",
+      "category": "other",
+      "size": 19098,
+      "modified_at": "2026-11-12T17:23:06.359843+00:00",
+      "last_checked_at": "2026-11-29T16:18:39.682147+00:00",
+      "exists": true,
+      "validated_path": true,
+      "aliases": [],
+      "record_id": "0dd4737c-89cd-5db0-ada0-2f5119eff1fc",
+      "type": "file"
+    },
+    {
+      "name": "index.js",
+      "path": "C:\\Users\\User\\Downloads\\Nova pasta\\spicetify-visualizer-dist\\index.js",
+      "original_name": "index.js",
+      "extension": ".js",
+      "category": "other",
+      "size": 52033,
+      "modified_at": "2026-10-21T04:14:06+00:00",
+      "last_checked_at": "2026-11-29T16:18:39.682348+00:00",
+      "exists": true,
+      "validated_path": true,
+      "aliases": [],
+      "record_id": "b44a5bce-cca9-545c-a36d-8c095c8ab51d",
+      "type": "file"
+    },
+    {
+      "name": "manifest.json",
+      "path": "C:\\Users\\User\\Downloads\\Nova pasta\\spicetify-visualizer-dist\\manifest.json",
+      "original_name": "manifest.json",
+      "extension": ".json",
+      "category": "other",
+      "size": 3470,
+      "modified_at": "2026-10-21T04:14:06+00:00",
+      "last_checked_at": "2026-11-29T16:18:39.682614+00:00",
+      "exists": true,
+      "validated_path": true,
+      "aliases": [],
+      "record_id": "9f4365a7-49ad-5b0a-8cc6-9cdd750e9de0",
+      "type": "file"
+    },
+    {
+      "name": "style.css",
+      "path": "C:\\Users\\User\\Downloads\\Nova pasta\\spicetify-visualizer-dist\\style.css",
+      "original_name": "style.css",
+      "extension": ".css",
+      "category": "other",
+      "size": 1229,
+      "modified_at": "2026-10-21T04:14:06+00:00",
+      "last_checked_at": "2026-11-29T16:18:39.682719+00:00",
+      "exists": true,
+      "validated_path": true,
+      "aliases": [],
+      "record_id": "0e789519-b16e-54e2-a1f5-3f9c4d19783b",
+      "type": "file"
+    }
+  ],
+  "folders": [
+    {
+      "name": "spicetify-visualizer-dist",
+      "path": "C:\\Users\\User\\Downloads\\Nova pasta\\spicetify-visualizer-dist",
+      "original_name": "spicetify-visualizer-dist",
+      "extension": "",
+      "category": "folder",
+      "size": null,
+      "modified_at": "2026-10-21T04:14:06+00:00",
+      "last_checked_at": "2026-11-29T16:18:39.681531+00:00",
+      "exists": true,
+      "validated_path": true,
+      "aliases": [],
+      "record_id": "2abc569e-368e-51e8-824a-15cf8d4fc80d",
+      "type": "folder"
+    }
+  ],
+  "errors": []
+}
