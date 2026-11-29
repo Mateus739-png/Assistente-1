@@ -9,18 +9,36 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from enum import Enum
 import logging
 import os
 from pathlib import Path
 import string
 import threading
 from typing import Callable, Iterable
+import uuid
 
 from .indice_store import IndexRecord, IndexStore
 from .unidades import DriveInfo, DriveMonitor, detect_drives, drive_dicts
 
 
 logger = logging.getLogger(__name__)
+
+_ACTIVE_SCAN_JOBS: dict[str, dict[str, "ScanJob"]] = {}
+_ACTIVE_SCAN_JOBS_LOCK = threading.RLock()
+
+
+class ScanJobState(str, Enum):
+    PENDING = "pendente"
+    RUNNING = "executando"
+    CANCELLING = "cancelando"
+    COMPLETED = "concluida"
+    CANCELLED = "cancelada"
+    FAILED = "falhou"
+
+
+class OverlappingScanError(RuntimeError):
+    """Uma tarefa ativa já cobre uma das raízes solicitadas."""
 
 DEFAULT_IGNORED_NAMES = frozenset({
     ".git", ".hg", ".svn", "__pycache__", "node_modules", ".venv", "venv",
@@ -102,6 +120,7 @@ class FileIndexer:
         include_protected_roots: bool = False,
         ignored_names: frozenset[str] | None = None,
         ignored_path_parts: frozenset[str] | None = None,
+        _on_commit_started: Callable[[], None] | None = None,
     ) -> dict:
         config = self._config(
             roots,
@@ -110,30 +129,42 @@ class FileIndexer:
             ignored_path_parts=ignored_path_parts,
         )
         cancel_event = cancel_event or threading.Event()
-        previous = self.store.load()
-        records_by_id = self._previous_records(previous)
+        initial = self.store.load()
+        initial_records = self._previous_records(initial)
         selected_roots = tuple(Path(root) for root in config.roots)
-        selected_ids = set()
+        observed_records = {}
+        observed_paths = {}
+        examined_directories = set()
+        unexamined_paths = set()
         errors = []
         processed = discovered = skipped = 0
+        callback_enabled = True
 
         def report(path=None):
-            if progress_callback:
-                progress_callback(ScanProgress(
-                    roots=config.roots,
-                    current_path=str(path) if path else None,
-                    processed=processed,
-                    discovered=discovered,
-                    skipped=skipped,
-                    errors=len(errors),
-                    cancelled=cancel_event.is_set(),
-                ))
+            nonlocal callback_enabled
+            if progress_callback and callback_enabled:
+                try:
+                    progress_callback(ScanProgress(
+                        roots=config.roots,
+                        current_path=str(path) if path else None,
+                        processed=processed,
+                        discovered=discovered,
+                        skipped=skipped,
+                        errors=len(errors),
+                        cancelled=cancel_event.is_set(),
+                    ))
+                except Exception:
+                    # A callback is advisory; it must not abort a scan or make
+                    # a committed index appear to have failed.
+                    callback_enabled = False
+                    logger.exception("Callback de progresso do indexador falhou; desativando-o")
 
         for root in selected_roots:
             if cancel_event.is_set():
                 break
             if not root.is_dir():
                 errors.append(self._error(root, "root_not_accessible", "Raiz não encontrada ou não é uma pasta"))
+                unexamined_paths.add(self._path_key(root))
                 report(root)
                 continue
             stack = [root]
@@ -141,69 +172,221 @@ class FileIndexer:
                 directory = stack.pop()
                 if self._ignored(directory, config):
                     skipped += 1
+                    unexamined_paths.add(self._path_key(directory))
                     continue
                 try:
-                    entries = list(os.scandir(directory))
+                    directory_complete = True
+                    with os.scandir(directory) as entries:
+                        for entry in entries:
+                            if cancel_event.is_set():
+                                directory_complete = False
+                                break
+                            path = Path(entry.path)
+                            processed += 1
+                            report(path)
+                            if self._ignored(path, config):
+                                skipped += 1
+                                unexamined_paths.add(self._path_key(path))
+                                continue
+                            try:
+                                is_dir = entry.is_dir(follow_symlinks=False)
+                            except OSError as error:
+                                errors.append(self._error(path, type(error).__name__, str(error)))
+                                skipped += 1
+                                unexamined_paths.add(self._path_key(path))
+                                continue
+                            if is_dir:
+                                # Traverse even if its metadata cannot be read;
+                                # the failed path remains protected from stale marking.
+                                stack.append(path)
+                                record_type = "folder"
+                            else:
+                                try:
+                                    if entry.is_symlink():
+                                        skipped += 1
+                                        unexamined_paths.add(self._path_key(path))
+                                        continue
+                                except OSError as error:
+                                    errors.append(self._error(path, type(error).__name__, str(error)))
+                                    skipped += 1
+                                    unexamined_paths.add(self._path_key(path))
+                                    continue
+                                record_type = (
+                                    "application"
+                                    if path.suffix.casefold() in APPLICATION_EXTENSIONS
+                                    else "file"
+                                )
+                            try:
+                                record = self._record_for(path, record_type)
+                            except (PermissionError, OSError) as error:
+                                errors.append(self._error(path, type(error).__name__, str(error)))
+                                skipped += 1
+                                unexamined_paths.add(self._path_key(path))
+                                continue
+                            raw = record.to_dict()
+                            observed_records[record.record_id] = raw
+                            observed_paths[self._path_key(path)] = record.record_type
+                            discovered += 1
+                    if directory_complete and not cancel_event.is_set():
+                        examined_directories.add(self._path_key(directory))
                 except (PermissionError, OSError) as error:
                     errors.append(self._error(directory, type(error).__name__, str(error)))
                     skipped += 1
+                    unexamined_paths.add(self._path_key(directory))
                     report(directory)
+
+        def commit(latest):
+            # Resolve the scan against the newest database while IndexStore
+            # holds its reentrant thread/process lock for the whole transaction.
+            latest_records = self._previous_records(latest)
+            merged_records = dict(latest_records)
+
+            for record_id, scanned in observed_records.items():
+                initial_record = initial_records.get(record_id)
+                current_record = latest_records.get(record_id)
+                if initial_record is not None and current_record is None:
+                    # A concurrent remove wins over an older scan snapshot.
                     continue
-
-                for entry in entries:
-                    if cancel_event.is_set():
-                        break
-                    path = Path(entry.path)
-                    processed += 1
-                    report(path)
-                    if self._ignored(path, config):
-                        skipped += 1
+                if current_record is not None:
+                    if initial_record is not None and current_record != initial_record:
+                        # Preserve a concurrent update; the scan did not own it.
                         continue
-                    try:
-                        is_dir = entry.is_dir(follow_symlinks=False)
-                    except OSError as error:
-                        errors.append(self._error(path, type(error).__name__, str(error)))
-                        skipped += 1
+                    if initial_record is None:
+                        # This record was added after the scan snapshot.
                         continue
-                    if is_dir:
-                        stack.append(path)
-                        record = self._record_for(path, "folder")
-                    else:
-                        try:
-                            if entry.is_symlink():
-                                skipped += 1
-                                continue
-                            record = self._record_for(path, "application" if path.suffix.casefold() in APPLICATION_EXTENSIONS else "file")
-                        except (PermissionError, OSError) as error:
-                            errors.append(self._error(path, type(error).__name__, str(error)))
-                            skipped += 1
-                            continue
-                    records_by_id[record.record_id] = record.to_dict()
-                    selected_ids.add(record.record_id)
-                    discovered += 1
+                    merged_records[record_id] = self._merge_scanned_record(current_record, scanned)
+                elif initial_record is None:
+                    merged_records[record_id] = dict(scanned)
 
-        # Uma varredura incompleta nao consegue provar que registros nao vistos
-        # foram removidos: cancelamento, raiz indisponivel ou erro de permissao
-        # devem preservar o estado anterior ate uma passada completa.
-        if incremental and not cancel_event.is_set() and not errors:
-            for record_id, raw in list(records_by_id.items()):
-                path = Path(raw["path"])
-                if self._inside_any(path, selected_roots) and record_id not in selected_ids:
-                    raw["exists"] = False
-                    raw["validated_path"] = False
-                    raw["last_checked_at"] = self._now()
+            cancelled_at_commit = cancel_event.is_set()
+            if incremental and not cancelled_at_commit:
+                missing_folders = self._confirmed_missing_folders(
+                    initial_records,
+                    latest_records,
+                    observed_records,
+                    observed_paths,
+                    examined_directories,
+                    unexamined_paths,
+                    selected_roots,
+                )
+                for record_id, initial_record in initial_records.items():
+                    current_record = latest_records.get(record_id)
+                    if current_record is None or current_record != initial_record:
+                        # Concurrent removals and updates are never reverted.
+                        continue
+                    if record_id in observed_records:
+                        continue
+                    path = Path(initial_record["path"])
+                    if not self._inside_any(path, selected_roots):
+                        continue
+                    path_key = self._path_key(path)
+                    if self._under_any_path(path_key, unexamined_paths):
+                        continue
+                    parent_key = self._path_key(path.parent)
+                    has_evidence = (
+                        path_key in observed_paths
+                        or parent_key in examined_directories
+                        or self._under_any_path(path_key, missing_folders)
+                    )
+                    if not has_evidence:
+                        continue
+                    stale = dict(current_record)
+                    stale["exists"] = False
+                    stale["validated_path"] = False
+                    stale["last_checked_at"] = self._now()
+                    merged_records[record_id] = stale
 
-        database = self._compose(previous, records_by_id, config.roots, errors, cancelled=cancel_event.is_set())
-        self.store.save(database)
+            # Keep errors added concurrently after the scan snapshot, while
+            # replacing the snapshot's old error list with this scan's outcome.
+            initial_errors = initial.get("errors", [])
+            latest_errors = latest.get("errors", [])
+            concurrent_errors = [item for item in latest_errors if item not in initial_errors]
+            merged_errors = []
+            for item in [*concurrent_errors, *errors]:
+                if item not in merged_errors:
+                    merged_errors.append(item)
+            return self._compose(
+                latest,
+                merged_records,
+                config.roots,
+                merged_errors,
+                cancelled=cancelled_at_commit,
+            )
+
+        if _on_commit_started is not None:
+            _on_commit_started()
+        database = self.store.transact(commit)
         report()
         return database
 
     def start_background(self, roots: Iterable[str | os.PathLike[str]], **kwargs) -> "ScanJob":
         if isinstance(roots, (str, os.PathLike)):
             roots = (roots,)
-        job = ScanJob(self, tuple(roots), kwargs)
-        job.start()
+        completion_callback = kwargs.pop("completion_callback", None)
+        if completion_callback is not None and not callable(completion_callback):
+            raise TypeError("completion_callback precisa ser uma função")
+        config = self._config(
+            roots,
+            include_protected_roots=kwargs.get("include_protected_roots", False),
+            ignored_names=kwargs.get("ignored_names"),
+            ignored_path_parts=kwargs.get("ignored_path_parts"),
+        )
+        normalized_roots = config.roots
+        store_key = os.path.normcase(os.path.abspath(os.fspath(self.store.path)))
+        job = ScanJob(self, normalized_roots, kwargs, completion_callback=completion_callback, store_key=store_key)
+        with _ACTIVE_SCAN_JOBS_LOCK:
+            active = _ACTIVE_SCAN_JOBS.setdefault(store_key, {})
+            for current in active.values():
+                if current.done:
+                    continue
+                overlapping = next(
+                    (
+                        (new_root, old_root)
+                        for new_root in normalized_roots
+                        for old_root in current.roots
+                        if self._roots_overlap(new_root, old_root)
+                    ),
+                    None,
+                )
+                if overlapping is not None:
+                    raise OverlappingScanError(
+                        f"Já existe uma indexação ativa em uma raiz sobreposta: {overlapping[1]}"
+                    )
+            active[job.task_id] = job
+            try:
+                job.start()
+            except Exception:
+                active.pop(job.task_id, None)
+                if not active:
+                    _ACTIVE_SCAN_JOBS.pop(store_key, None)
+                raise
         return job
+
+    @property
+    def active_jobs(self) -> tuple["ScanJob", ...]:
+        store_key = os.path.normcase(os.path.abspath(os.fspath(self.store.path)))
+        with _ACTIVE_SCAN_JOBS_LOCK:
+            return tuple(job for job in _ACTIVE_SCAN_JOBS.get(store_key, {}).values() if not job.done)
+
+    @staticmethod
+    def _roots_overlap(first: str, second: str) -> bool:
+        first_key = os.path.normcase(os.path.abspath(os.path.normpath(first)))
+        second_key = os.path.normcase(os.path.abspath(os.path.normpath(second)))
+        try:
+            common = os.path.commonpath((first_key, second_key))
+        except (OSError, ValueError):
+            return False
+        return common == first_key or common == second_key
+
+    @staticmethod
+    def _release_job(job: "ScanJob") -> None:
+        with _ACTIVE_SCAN_JOBS_LOCK:
+            active = _ACTIVE_SCAN_JOBS.get(job.store_key)
+            if active is None:
+                return
+            active.pop(job.task_id, None)
+            if not active:
+                _ACTIVE_SCAN_JOBS.pop(job.store_key, None)
 
     @staticmethod
     def _config(roots, *, include_protected_roots=False, ignored_names=None, ignored_path_parts=None) -> ScanConfig:
@@ -251,6 +434,89 @@ class FileIndexer:
                 if isinstance(raw, dict) and raw.get("record_id") and raw.get("path"):
                     result[raw["record_id"]] = dict(raw)
         return result
+
+    @staticmethod
+    def _path_key(path) -> str:
+        return os.path.normcase(os.path.abspath(os.path.normpath(os.fspath(path))))
+
+    @staticmethod
+    def _is_within_key(path_key: str, prefix_key: str) -> bool:
+        try:
+            return os.path.commonpath((path_key, prefix_key)) == prefix_key
+        except (OSError, ValueError):
+            return False
+
+    @classmethod
+    def _under_any_path(cls, path_key: str, prefixes) -> bool:
+        return any(cls._is_within_key(path_key, prefix) for prefix in prefixes)
+
+    @classmethod
+    def _confirmed_missing_folders(
+        cls,
+        initial_records,
+        latest_records,
+        observed_records,
+        observed_paths,
+        examined_directories,
+        unexamined_paths,
+        selected_roots,
+    ) -> set[str]:
+        """Return old folder paths proven absent by a complete parent listing.
+
+        A proven missing folder also proves its descendants unavailable, even
+        though those descendants could not themselves be enumerated.
+        """
+
+        candidates = []
+        for record_id, raw in initial_records.items():
+            if raw.get("type", raw.get("record_type")) != "folder":
+                continue
+            if latest_records.get(record_id) != raw:
+                continue
+            path = Path(raw["path"])
+            if not cls._inside_any(path, selected_roots):
+                continue
+            path_key = cls._path_key(path)
+            if cls._under_any_path(path_key, unexamined_paths):
+                continue
+            if record_id in observed_records and observed_records[record_id].get("type") == "folder":
+                continue
+            candidates.append((path_key, cls._path_key(path.parent)))
+
+        missing = set()
+        changed = True
+        while changed:
+            changed = False
+            for path_key, parent_key in candidates:
+                if path_key in missing:
+                    continue
+                seen_type = observed_paths.get(path_key)
+                directly_proven = (
+                    (seen_type is not None and seen_type != "folder")
+                    or (seen_type is None and parent_key in examined_directories)
+                )
+                nested_under_missing = any(
+                    prefix != path_key and cls._is_within_key(path_key, prefix)
+                    for prefix in missing
+                )
+                if directly_proven or nested_under_missing:
+                    missing.add(path_key)
+                    changed = True
+        return missing
+
+    @staticmethod
+    def _merge_scanned_record(current, scanned):
+        """Apply scanned filesystem facts while retaining user metadata."""
+
+        merged = dict(scanned)
+        aliases = current.get("aliases", [])
+        scanned_aliases = scanned.get("aliases", [])
+        if isinstance(aliases, list) and isinstance(scanned_aliases, list):
+            merged["aliases"] = list(dict.fromkeys([*aliases, *scanned_aliases]))
+        for key, value in current.items():
+            if key not in merged:
+                merged[key] = value
+        return merged
 
     @staticmethod
     def _record_for(path: Path, record_type: str) -> IndexRecord:
@@ -334,22 +600,56 @@ class FileIndexer:
 class ScanJob:
     """Controle de uma varredura em segundo plano."""
 
-    def __init__(self, indexer: FileIndexer, roots: tuple, kwargs: dict):
+    def __init__(
+        self,
+        indexer: FileIndexer,
+        roots: tuple,
+        kwargs: dict,
+        *,
+        completion_callback: Callable[["ScanJob"], None] | None = None,
+        store_key: str | None = None,
+    ):
+        self.task_id = str(uuid.uuid4())
+        self.roots = tuple(roots)
         self.cancel_event = threading.Event()
         self.done_event = threading.Event()
         self.result = None
         self.error = None
         self._indexer = indexer
-        self._roots = roots
+        self._roots = self.roots
         self._kwargs = dict(kwargs)
+        self._completion_callback = completion_callback
+        self.store_key = store_key or os.path.normcase(os.path.abspath(os.fspath(indexer.store.path)))
+        self._state = ScanJobState.PENDING
+        self._state_lock = threading.RLock()
+        self._started = False
+        self._finalized = False
+        self._completion_called = False
+        self._commit_started = False
         self._thread = threading.Thread(target=self._run, name="jarvis-index-scan", daemon=True)
 
     def start(self):
-        self._thread.start()
+        with self._state_lock:
+            if self._started:
+                raise RuntimeError("A tarefa de indexação já foi iniciada")
+            self._started = True
+            if self._state == ScanJobState.PENDING:
+                self._state = ScanJobState.RUNNING
+        try:
+            self._thread.start()
+        except Exception as error:
+            self.error = error
+            self._finish(ScanJobState.FAILED)
+            raise
         return self
 
     def cancel(self):
-        self.cancel_event.set()
+        with self._state_lock:
+            if self._state not in {ScanJobState.PENDING, ScanJobState.RUNNING} or self._commit_started:
+                return False
+            self.cancel_event.set()
+            self._state = ScanJobState.CANCELLING
+            return True
 
     def join(self, timeout: float | None = None):
         self._thread.join(timeout)
@@ -359,13 +659,52 @@ class ScanJob:
     def done(self):
         return self.done_event.is_set()
 
+    @property
+    def state(self) -> ScanJobState:
+        with self._state_lock:
+            return self._state
+
+    def _finish(self, state: ScanJobState):
+        with self._state_lock:
+            if self._finalized:
+                return False
+            if state == ScanJobState.COMPLETED and self._state == ScanJobState.CANCELLING:
+                state = ScanJobState.CANCELLED
+            self._state = state
+            self._finalized = True
+            self.done_event.set()
+
+        self._indexer._release_job(self)
+        if self._completion_callback is not None:
+            with self._state_lock:
+                if self._completion_called:
+                    return True
+                self._completion_called = True
+            try:
+                self._completion_callback(self)
+            except Exception:
+                logger.exception("Callback de conclusão da indexação falhou")
+        return True
+
+    def _mark_commit_started(self):
+        with self._state_lock:
+            self._commit_started = True
+
     def _run(self):
+        terminal_state = ScanJobState.COMPLETED
         try:
+            if self.cancel_event.is_set():
+                terminal_state = ScanJobState.CANCELLED
+                return
             self._kwargs["cancel_event"] = self.cancel_event
+            self._kwargs["_on_commit_started"] = self._mark_commit_started
             self.result = self._indexer.scan(self._roots, **self._kwargs)
+            if self.cancel_event.is_set():
+                terminal_state = ScanJobState.CANCELLED
         except Exception as error:
             self.error = error
+            terminal_state = ScanJobState.FAILED
             logger.exception("Falha na varredura do índice")
         finally:
-            self.done_event.set()
+            self._finish(terminal_state)
 

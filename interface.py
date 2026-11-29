@@ -3,6 +3,7 @@ from tkinter import ttk, simpledialog, messagebox, filedialog
 
 import threading
 import math
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import os
@@ -24,7 +25,7 @@ from automacoes.task_manager import StepStatus, TaskManager, TaskStatus
 from automacoes.conversation_store import ConversationStore
 from automacoes.memory_store import MemoryStore
 from automacoes.memory_intelligence import MemoryIntelligence
-from automacoes.indexador import FileIndexer, ScanProgress
+from automacoes.indexador import FileIndexer, OverlappingScanError, ScanJobState, ScanProgress
 
 from ia.qwen import (
     perguntar,
@@ -76,6 +77,9 @@ class JarvisInterface:
         self.root.title("Jarvis")
         self.root.geometry("1200x750")
         self.root.minsize(900, 600)
+        self._closing = False
+        self._close_deadline = None
+        self.root.protocol("WM_DELETE_WINDOW", self.fechar)
 
         try:
             self.root.state("zoomed")
@@ -97,8 +101,12 @@ class JarvisInterface:
         self.memory_intelligence = MemoryIntelligence()
         self.file_indexer = FileIndexer()
         self._index_job = None
+        self._index_jobs = {}
         self._index_progress_lock = threading.Lock()
         self._index_progress_latest = None
+        self._index_progress_by_job = {}
+        self._index_completion_by_job = {}
+        self._index_poll_scheduled = False
         self.pending_memory_action = None
         self.conversation_store = ConversationStore()
         self.persistence_executor = ThreadPoolExecutor(max_workers=1)
@@ -462,6 +470,8 @@ class JarvisInterface:
 
         publico = not perfil_publico_atual
         self.perfil_atual = ("P" + chr(250) + "blico") if publico else "Privado"
+        if publico:
+            self._cancelar_indexacoes_ativas()
         estado = "disabled" if publico else "normal"
         self.botao_aula.configure(state=estado)
         self.botao_print.configure(state=estado)
@@ -506,11 +516,11 @@ class JarvisInterface:
 
     def selecionar_raizes_indexacao(self):
         """Seleciona explicitamente uma ou mais pastas para indexacao local."""
+        if self._closing:
+            return None
         if self.perfil_atual == ("P" + chr(250) + "blico"):
             self.indexacao_status.configure(text="Indexacao disponivel somente no perfil privado")
             return None
-        if self._index_job is not None and not self._index_job.done:
-            return self._index_job
 
         roots = []
         while True:
@@ -534,12 +544,11 @@ class JarvisInterface:
 
     def iniciar_indexacao(self, roots):
         """Inicia start_background sem executar leitura de diretorios na UI."""
+        if self._closing:
+            return None
         if self.perfil_atual == ("P" + chr(250) + "blico"):
             self.indexacao_status.configure(text="Indexacao disponivel somente no perfil privado")
             return None
-        if self._index_job is not None and not self._index_job.done:
-            self.indexacao_status.configure(text="Uma indexacao ja esta em andamento")
-            return self._index_job
 
         unique_roots = []
         seen = set()
@@ -553,51 +562,103 @@ class JarvisInterface:
             self.indexacao_status.configure(text="Selecione pelo menos uma pasta")
             return None
 
+        job_key = uuid.uuid4().hex
         with self._index_progress_lock:
             self._index_progress_latest = None
+            self._index_progress_by_job.pop(job_key, None)
         try:
             job = self.file_indexer.start_background(
                 unique_roots,
-                progress_callback=self._receber_progresso_indexacao,
+                progress_callback=lambda progress, key=job_key: self._receber_progresso_indexacao(progress, key),
+                completion_callback=lambda completed, key=job_key: self._receber_conclusao_indexacao(key, completed),
                 incremental=True,
                 include_protected_roots=False,
             )
+        except OverlappingScanError as error:
+            self.indexacao_status.configure(text=f"Raiz já coberta por outra indexação: {str(error)[:100]}")
+            return None
         except Exception as error:
             logging.exception("Nao foi possivel iniciar a indexacao local")
             self.indexacao_status.configure(text=f"Falha ao iniciar: {type(error).__name__}")
             return None
 
+        self._index_jobs[job_key] = job
         self._index_job = job
-        self.botao_indexar.configure(state="disabled")
+        self.botao_indexar.configure(state="normal")
         self.botao_cancelar_indexacao.configure(state="normal")
-        self.indexacao_status.configure(text="Indexacao em segundo plano iniciada")
-        self.root.after(150, self._poll_indexacao)
+        self.indexacao_status.configure(text=f"Indexação em segundo plano iniciada ({len(self._index_jobs)} ativa(s))")
+        self._agendar_poll_indexacao()
         return job
 
-    def _receber_progresso_indexacao(self, progress: ScanProgress):
+    def _receber_progresso_indexacao(self, progress: ScanProgress, job_id=None):
         """Callback da thread do indexador; nao acessa widgets Tkinter."""
         with self._index_progress_lock:
-            self._index_progress_latest = progress
+            if self._closing:
+                return
+            if job_id is None:
+                self._index_progress_latest = progress
+            else:
+                self._index_progress_by_job[job_id] = progress
+
+    def _receber_conclusao_indexacao(self, job_id, job):
+        """Registra conclusão sem acessar Tk; o loop principal renderiza o estado."""
+        with self._index_progress_lock:
+            if self._closing:
+                return
+            if job_id not in self._index_jobs:
+                return
+            self._index_completion_by_job[job_id] = (job.state, job.error)
+
+    def _agendar_poll_indexacao(self):
+        if self._closing or self._index_poll_scheduled:
+            return
+        self._index_poll_scheduled = True
+        self.root.after(150, self._poll_indexacao)
 
     def _poll_indexacao(self):
         """Atualiza a interface na thread Tk e finaliza o estado do job."""
-        job = self._index_job
-        if job is None:
+        self._index_poll_scheduled = False
+        if self._closing:
             return
         with self._index_progress_lock:
-            progress = self._index_progress_latest
-        if progress is not None:
+            jobs = dict(self._index_jobs)
+            progress_by_job = dict(self._index_progress_by_job)
+            legacy_progress = self._index_progress_latest
+
+        # Compatibilidade com instâncias antigas ou chamadas de teste que
+        # ainda atribuem diretamente ao campo singular.
+        if not jobs and self._index_job is not None:
+            jobs = {"legacy": self._index_job}
+
+        completed = []
+        active = []
+        for job_id, job in jobs.items():
+            if job.done:
+                completed.append((job_id, job))
+            else:
+                active.append((job_id, job))
+
+        if active:
+            job_id, job = active[-1]
+            progress = progress_by_job.get(job_id, legacy_progress if job_id == "legacy" else None)
+        elif completed:
+            job_id, job = completed[-1]
+            progress = progress_by_job.get(job_id, legacy_progress if job_id == "legacy" else None)
+        else:
+            progress = legacy_progress
+
+        if active and progress is not None:
             current = Path(progress.current_path).name if progress.current_path else ""
             detail = f" — {current}" if current else ""
             self.indexacao_status.configure(
                 text=(
-                    f"Indexando: {progress.processed} visitados, "
+                    f"{len(active)} indexação(ões): {progress.processed} visitados, "
                     f"{progress.discovered} registros, {progress.skipped} ignorados, "
                     f"{progress.errors} erros{detail}"
                 )
             )
-
-        if job.done:
+        elif completed:
+            job_id, job = completed[-1]
             if job.error is not None:
                 detail = str(job.error).strip() or type(job.error).__name__
                 self.indexacao_status.configure(text=f"Indexacao falhou: {detail[:120]}")
@@ -605,28 +666,83 @@ class JarvisInterface:
                 database = job.result or {}
                 total = sum(len(database.get(bucket, [])) for bucket in ("applications", "files", "folders"))
                 errors = len(database.get("errors", []))
-                if progress is not None and progress.cancelled:
+                cancelled = (
+                    getattr(job, "state", None) == ScanJobState.CANCELLED
+                    or (progress is not None and progress.cancelled)
+                )
+                if cancelled:
                     message = f"Indexacao cancelada; indice preservado ({total} registros)"
                 else:
                     message = f"Indexacao concluida ({total} registros)"
                 if errors:
                     message += f", {errors} erros ou pastas indisponiveis"
                 self.indexacao_status.configure(text=message)
-            self._index_job = None
-            self.botao_cancelar_indexacao.configure(state="disabled")
-            private = self.perfil_atual != ("P" + chr(250) + "blico")
-            self.botao_indexar.configure(state="normal" if private else "disabled")
-            return
-        self.root.after(150, self._poll_indexacao)
 
-    def cancelar_indexacao(self):
-        job = self._index_job
+        for job_id, _job in completed:
+            if job_id != "legacy":
+                self._index_jobs.pop(job_id, None)
+            with self._index_progress_lock:
+                self._index_progress_by_job.pop(job_id, None)
+                self._index_completion_by_job.pop(job_id, None)
+        self._index_job = active[-1][1] if active else None
+        self.botao_indexar.configure(
+            state="normal" if self.perfil_atual != ("P" + chr(250) + "blico") else "disabled"
+        )
+        if active:
+            self.botao_cancelar_indexacao.configure(state="normal")
+            self._agendar_poll_indexacao()
+        else:
+            self.botao_cancelar_indexacao.configure(state="disabled")
+            if not completed:
+                self.indexacao_status.configure(text="Nenhuma indexação ativa")
+
+    def cancelar_indexacao(self, job_id=None):
+        jobs = getattr(self, "_index_jobs", {})
+        if job_id is not None:
+            job = jobs.get(job_id)
+        else:
+            active_jobs = [current for current in jobs.values() if not current.done]
+            job = active_jobs[-1] if active_jobs else self._index_job
         if job is None or job.done:
             return False
-        job.cancel()
-        self.botao_cancelar_indexacao.configure(state="disabled")
-        self.indexacao_status.configure(text="Cancelamento solicitado; registros anteriores serao preservados")
+        cancelled = bool(job.cancel())
+        if cancelled and not self._closing:
+            self.botao_cancelar_indexacao.configure(state="disabled")
+            self.indexacao_status.configure(text="Cancelamento solicitado; registros anteriores serao preservados")
+        return cancelled
+
+    def _cancelar_indexacoes_ativas(self):
+        jobs = list(getattr(self, "_index_jobs", {}).values())
+        if not jobs and self._index_job is not None:
+            jobs = [self._index_job]
+        for job in jobs:
+            if not job.done:
+                job.cancel()
+
+    def fechar(self):
+        """Cancela indexações e fecha a janela após uma espera cooperativa limitada."""
+        if self._closing:
+            return False
+        self._closing = True
+        self._close_deadline = time.monotonic() + 2.0
+        self._cancelar_indexacoes_ativas()
+        self._aguardar_indexacoes_ao_fechar()
         return True
+
+    def _aguardar_indexacoes_ao_fechar(self):
+        jobs = list(getattr(self, "_index_jobs", {}).values())
+        if not jobs and self._index_job is not None:
+            jobs = [self._index_job]
+        if any(not job.done for job in jobs) and time.monotonic() < self._close_deadline:
+            try:
+                self.root.after(50, self._aguardar_indexacoes_ao_fechar)
+            except tk.TclError:
+                pass
+            return
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
 
     def nova_conversa(self):
         with self.contexto_intencoes_lock:
